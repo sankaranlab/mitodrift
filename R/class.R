@@ -193,6 +193,7 @@ MitoDrift <- R6::R6Class("MitoDrift",
             # Convert to log probabilities
             self$logA <- as.vector(t(log(self$A)))
             self$logP <- convert_logliks_to_logP_list(self$leaf_likelihoods, self$tree_init)
+            release_heap_memory()
         },
         
         #' @description Fit tree parameters using Expectation-Maximization (EM) algorithm
@@ -253,6 +254,7 @@ MitoDrift <- R6::R6Class("MitoDrift",
                 global_vaf = self$global_vaf,
                 emission_ecm_steps = emission_ecm_steps
             )
+            release_heap_memory()
 
             # Update model parameters with fitted values
             for (param in intersect(c('ngen', 'eps', 'err', 'contamination_rate'), names(params_est))) {
@@ -306,6 +308,8 @@ MitoDrift <- R6::R6Class("MitoDrift",
             )
 
             self$tree_ml = tree_list %>% .[[length(.)]]
+            rm(tree_list)
+            release_heap_memory()
 
             message("ML tree optimization completed!")
             if (!is.null(self$ml_trace_file)) {

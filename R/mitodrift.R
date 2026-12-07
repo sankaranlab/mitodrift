@@ -116,6 +116,19 @@ optimize_tree_cpp = function(
     return(tree_list)
 }
 
+#' Release memory freed by a finished pipeline stage back to the OS
+#'
+#' Runs R's garbage collector, then [release_free_heap()] (glibc
+#' `malloc_trim`). Large transient stages (EM, building `logP`, ML scoring)
+#' otherwise leave their peak resident for the rest of the run, stacked under
+#' the MCMC caches. Has no effect on results.
+#' @return Invisibly, whether any heap memory was released.
+#' @keywords internal
+release_heap_memory = function() {
+    gc(verbose = FALSE)
+    invisible(release_free_heap())
+}
+
 #' Reorder a phylo object to postorder
 #'
 #' Creates a deep copy of the phylogeny and reorders its edge matrix to
@@ -615,6 +628,7 @@ run_tree_mcmc_batch = function(
 
     RhpcBLASctl::blas_set_num_threads(1)
     RhpcBLASctl::omp_set_num_threads(1)
+    release_heap_memory()
 
     ncores_qs <- if (isTRUE(qs2:::check_TBB())) ncores_qs else 1L
     message('Using ', ncores_qs, ' cores for saving/writing MCMC trace')

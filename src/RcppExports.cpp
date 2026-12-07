@@ -56,6 +56,16 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// release_free_heap
+bool release_free_heap();
+RcppExport SEXP _mitodrift_release_free_heap() {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    rcpp_result_gen = Rcpp::wrap(release_free_heap());
+    return rcpp_result_gen;
+END_RCPP
+}
 // reorderRcpp
 arma::Col<int> reorderRcpp(const arma::Col<int>& E);
 RcppExport SEXP _mitodrift_reorderRcpp(SEXP ESEXP) {
@@ -308,6 +318,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_mitodrift_prop_clades_par", (DL_FUNC) &_mitodrift_prop_clades_par, 4},
     {"_mitodrift_compute_node_edge_stats_bp2", (DL_FUNC) &_mitodrift_compute_node_edge_stats_bp2, 3},
     {"_mitodrift_get_leaf_liks_mat_cpp", (DL_FUNC) &_mitodrift_get_leaf_liks_mat_cpp, 8},
+    {"_mitodrift_release_free_heap", (DL_FUNC) &_mitodrift_release_free_heap, 0},
     {"_mitodrift_reorderRcpp", (DL_FUNC) &_mitodrift_reorderRcpp, 1},
     {"_mitodrift_nnin_cpp", (DL_FUNC) &_mitodrift_nnin_cpp, 2},
     {"_mitodrift_logSumExp", (DL_FUNC) &_mitodrift_logSumExp, 1},

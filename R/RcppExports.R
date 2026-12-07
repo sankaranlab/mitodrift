@@ -27,6 +27,10 @@ get_leaf_liks_mat_cpp <- function(amat, dmat, vafs, eps = 0.0, ncores = 1L, log 
     .Call('_mitodrift_get_leaf_liks_mat_cpp', PACKAGE = 'mitodrift', amat, dmat, vafs, eps, ncores, log, contamination_rate, global_vaf)
 }
 
+release_free_heap <- function() {
+    .Call('_mitodrift_release_free_heap', PACKAGE = 'mitodrift')
+}
+
 #' definitions for logSumExp function
 NULL
 
