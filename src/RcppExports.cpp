@@ -26,13 +26,13 @@ BEGIN_RCPP
 END_RCPP
 }
 // compute_node_edge_stats_bp2
-Rcpp::List compute_node_edge_stats_bp2(arma::Col<int> E, const std::vector< std::vector<double> >& logP_list, const std::vector<double>& logA);
+Rcpp::List compute_node_edge_stats_bp2(arma::Col<int> E, const Rcpp::List& logP_list, const std::vector<double>& logA);
 RcppExport SEXP _mitodrift_compute_node_edge_stats_bp2(SEXP ESEXP, SEXP logP_listSEXP, SEXP logASEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< arma::Col<int> >::type E(ESEXP);
-    Rcpp::traits::input_parameter< const std::vector< std::vector<double> >& >::type logP_list(logP_listSEXP);
+    Rcpp::traits::input_parameter< const Rcpp::List& >::type logP_list(logP_listSEXP);
     Rcpp::traits::input_parameter< const std::vector<double>& >::type logA(logASEXP);
     rcpp_result_gen = Rcpp::wrap(compute_node_edge_stats_bp2(E, logP_list, logA));
     return rcpp_result_gen;

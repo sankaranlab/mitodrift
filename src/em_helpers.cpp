@@ -370,8 +370,8 @@ struct ComputeNodeEdgeStatsWorker : public Worker {
     const std::vector<double>& row_maxA;
     const std::vector<double>& expA_shifted;
     const std::vector<double>& expA;
-    const std::vector< std::vector<double> >& logP_list;
-    std::vector< std::vector<double> >& leaf_storage;
+    const std::vector<const double*>& logP_ptrs;   // per locus, row-major C x n
+    const std::vector<double*>& leaf_ptrs;          // per locus, nTips x C column-major (R matrix)
     std::vector< std::vector<double> >& edge_counts_local;
     std::vector<double>& logZ_vals;
 
@@ -382,16 +382,16 @@ struct ComputeNodeEdgeStatsWorker : public Worker {
         const std::vector<double>& row_maxA_,
         const std::vector<double>& expA_shifted_,
         const std::vector<double>& expA_,
-        const std::vector< std::vector<double> >& logP_list_,
-        std::vector< std::vector<double> >& leaf_storage_,
+        const std::vector<const double*>& logP_ptrs_,
+        const std::vector<double*>& leaf_ptrs_,
         std::vector< std::vector<double> >& edge_counts_local_,
         std::vector<double>& logZ_vals_)
         : m(m_), n(n_), C(C_), root(root_), tip_ids(tip_ids_),
           parent_ptr(parent_ptr_), child_ptr(child_ptr_),
           children_of(children_of_),
           row_maxA(row_maxA_), expA_shifted(expA_shifted_), expA(expA_),
-          logP_list(logP_list_),
-          leaf_storage(leaf_storage_), edge_counts_local(edge_counts_local_),
+          logP_ptrs(logP_ptrs_),
+          leaf_ptrs(leaf_ptrs_), edge_counts_local(edge_counts_local_),
           logZ_vals(logZ_vals_) {}
 
     void operator()(std::size_t begin, std::size_t end) {
@@ -412,7 +412,7 @@ struct ComputeNodeEdgeStatsWorker : public Worker {
         stack.reserve(static_cast<size_t>(n));
 
         for (std::size_t idx_l = begin; idx_l < end; ++idx_l) {
-            const double* const P = logP_list[idx_l].data();
+            const double* const P = logP_ptrs[idx_l];
             double logZ_root = 0.0;
 
             std::fill(Uin.begin(), Uin.end(), 0.0);
@@ -493,7 +493,7 @@ struct ComputeNodeEdgeStatsWorker : public Worker {
                 if (v == root) logZ_root = maxW + std::log(denom);
             }
 
-            double* const leaf_out = leaf_storage[idx_l].data();
+            double* const leaf_out = leaf_ptrs[idx_l];
             for (size_t tip_idx = 0; tip_idx < tip_ids.size(); ++tip_idx) {
                 const int node_id = tip_ids[tip_idx];
                 double sum = 0.0;
@@ -555,13 +555,28 @@ struct ComputeNodeEdgeStatsWorker : public Worker {
 // [[Rcpp::export]]
 Rcpp::List compute_node_edge_stats_bp2(
     arma::Col<int> E,
-    const std::vector< std::vector<double> >& logP_list,
+    const Rcpp::List& logP_list,
     const std::vector<double>& logA)
 {
+    // Read logP in place (no Rcpp deep copy of the n*C*L list).
     const int L = static_cast<int>(logP_list.size());
     const int C = static_cast<int>(std::sqrt(logA.size()));
     if (L <= 0) Rcpp::stop("logP_list must be non-empty");
-    const int n = static_cast<int>(logP_list[0].size() / C);
+    std::vector<Rcpp::NumericVector> logP_keep;
+    std::vector<const double*> logP_ptrs(static_cast<size_t>(L));
+    std::size_t logP_len = 0;
+    for (int l = 0; l < L; ++l) {
+        SEXP el = logP_list[l];
+        if (TYPEOF(el) != REALSXP) {
+            logP_keep.emplace_back(Rcpp::as<Rcpp::NumericVector>(el));
+            el = logP_keep.back();
+        }
+        const std::size_t el_len = static_cast<std::size_t>(Rf_xlength(el));
+        if (l == 0) logP_len = el_len;
+        else if (el_len != logP_len) Rcpp::stop("All logP_list elements must have the same length");
+        logP_ptrs[static_cast<size_t>(l)] = REAL(el);
+    }
+    const int n = static_cast<int>(logP_len / C);
     const int m = static_cast<int>(E.n_elem / 2);
 
     E = reorderRcpp(E);
@@ -583,9 +598,15 @@ Rcpp::List compute_node_edge_stats_bp2(
     }
     const int nTips = static_cast<int>(tip_ids.size());
 
-    std::vector< std::vector<double> > leaf_storage(
-        static_cast<size_t>(L),
-        std::vector<double>(static_cast<size_t>(nTips) * static_cast<size_t>(C)));
+    // Tip beliefs are written by the workers straight into the returned R
+    // matrices (nTips x C, column-major), allocated here on the main thread.
+    Rcpp::List leaf_list(L);
+    std::vector<double*> leaf_ptrs(static_cast<size_t>(L));
+    for (int l = 0; l < L; ++l) {
+        Rcpp::NumericMatrix leaf_mat(nTips, C);
+        leaf_ptrs[static_cast<size_t>(l)] = leaf_mat.begin();
+        leaf_list[l] = leaf_mat;
+    }
     std::vector< std::vector<double> > edge_counts_local(
         static_cast<size_t>(L),
         std::vector<double>(static_cast<size_t>(C) * static_cast<size_t>(C), 0.0));
@@ -611,26 +632,14 @@ Rcpp::List compute_node_edge_stats_bp2(
         row_maxA,
         expA_shifted,
         expA,
-        logP_list,
-        leaf_storage,
+        logP_ptrs,
+        leaf_ptrs,
         edge_counts_local,
         logZ_vals);
 
     parallelFor(0, static_cast<size_t>(L), worker);
 
     double logZ_total = std::accumulate(logZ_vals.begin(), logZ_vals.end(), 0.0);
-
-    Rcpp::List leaf_list(L);
-    for (int l = 0; l < L; ++l) {
-        Rcpp::NumericMatrix leaf_mat(nTips, C);
-        const std::vector<double>& leaf_vec = leaf_storage[l];
-        for (int v = 0; v < nTips; ++v) {
-            for (int c = 0; c < C; ++c) {
-                leaf_mat(v, c) = leaf_vec[static_cast<size_t>(v) + static_cast<size_t>(c) * nTips];
-            }
-        }
-        leaf_list[l] = leaf_mat;
-    }
 
     std::vector<double> edge_counts(static_cast<size_t>(C) * static_cast<size_t>(C), 0.0);
     for (const auto& vec : edge_counts_local) {
