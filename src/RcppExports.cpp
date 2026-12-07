@@ -108,13 +108,13 @@ BEGIN_RCPP
 END_RCPP
 }
 // score_tree_bp_wrapper2
-double score_tree_bp_wrapper2(arma::Col<int> E, const std::vector< std::vector<double> >& logP_list, const std::vector<double>& logA);
+double score_tree_bp_wrapper2(arma::Col<int> E, const Rcpp::List& logP_list, const std::vector<double>& logA);
 RcppExport SEXP _mitodrift_score_tree_bp_wrapper2(SEXP ESEXP, SEXP logP_listSEXP, SEXP logASEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< arma::Col<int> >::type E(ESEXP);
-    Rcpp::traits::input_parameter< const std::vector< std::vector<double> >& >::type logP_list(logP_listSEXP);
+    Rcpp::traits::input_parameter< const Rcpp::List& >::type logP_list(logP_listSEXP);
     Rcpp::traits::input_parameter< const std::vector<double>& >::type logA(logASEXP);
     rcpp_result_gen = Rcpp::wrap(score_tree_bp_wrapper2(E, logP_list, logA));
     return rcpp_result_gen;
@@ -179,13 +179,13 @@ BEGIN_RCPP
 END_RCPP
 }
 // nni_cpp_parallel_cached
-NumericVector nni_cpp_parallel_cached(arma::Col<int> E, const std::vector<std::vector<double>>& logP, const std::vector<double>& logA);
+NumericVector nni_cpp_parallel_cached(arma::Col<int> E, const Rcpp::List& logP, const std::vector<double>& logA);
 RcppExport SEXP _mitodrift_nni_cpp_parallel_cached(SEXP ESEXP, SEXP logPSEXP, SEXP logASEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< arma::Col<int> >::type E(ESEXP);
-    Rcpp::traits::input_parameter< const std::vector<std::vector<double>>& >::type logP(logPSEXP);
+    Rcpp::traits::input_parameter< const Rcpp::List& >::type logP(logPSEXP);
     Rcpp::traits::input_parameter< const std::vector<double>& >::type logA(logASEXP);
     rcpp_result_gen = Rcpp::wrap(nni_cpp_parallel_cached(E, logP, logA));
     return rcpp_result_gen;
@@ -237,13 +237,13 @@ BEGIN_RCPP
 END_RCPP
 }
 // tree_mcmc_parallel_seeded
-std::vector< std::vector<arma::Col<int>> > tree_mcmc_parallel_seeded(std::vector< arma::Col<int> > start_edges, const std::vector< std::vector<double> >& logP, const std::vector<double>& logA, const std::vector<int>& max_iter_vec, const std::vector<int>& seeds);
+std::vector< std::vector<arma::Col<int>> > tree_mcmc_parallel_seeded(std::vector< arma::Col<int> > start_edges, const Rcpp::List& logP, const std::vector<double>& logA, const std::vector<int>& max_iter_vec, const std::vector<int>& seeds);
 RcppExport SEXP _mitodrift_tree_mcmc_parallel_seeded(SEXP start_edgesSEXP, SEXP logPSEXP, SEXP logASEXP, SEXP max_iter_vecSEXP, SEXP seedsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< std::vector< arma::Col<int> > >::type start_edges(start_edgesSEXP);
-    Rcpp::traits::input_parameter< const std::vector< std::vector<double> >& >::type logP(logPSEXP);
+    Rcpp::traits::input_parameter< const Rcpp::List& >::type logP(logPSEXP);
     Rcpp::traits::input_parameter< const std::vector<double>& >::type logA(logASEXP);
     Rcpp::traits::input_parameter< const std::vector<int>& >::type max_iter_vec(max_iter_vecSEXP);
     Rcpp::traits::input_parameter< const std::vector<int>& >::type seeds(seedsSEXP);
@@ -252,13 +252,13 @@ BEGIN_RCPP
 END_RCPP
 }
 // tree_mc3_parallel_seeded_serial
-List tree_mc3_parallel_seeded_serial(std::vector<std::vector<arma::Col<int>>> start_edges, const std::vector<std::vector<double>>& logP, const std::vector<double>& logA, const std::vector<int>& max_iter_vec, const std::vector<int>& seeds, const std::vector<double>& temperatures, int swap_interval);
+List tree_mc3_parallel_seeded_serial(std::vector<std::vector<arma::Col<int>>> start_edges, const Rcpp::List& logP, const std::vector<double>& logA, const std::vector<int>& max_iter_vec, const std::vector<int>& seeds, const std::vector<double>& temperatures, int swap_interval);
 RcppExport SEXP _mitodrift_tree_mc3_parallel_seeded_serial(SEXP start_edgesSEXP, SEXP logPSEXP, SEXP logASEXP, SEXP max_iter_vecSEXP, SEXP seedsSEXP, SEXP temperaturesSEXP, SEXP swap_intervalSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< std::vector<std::vector<arma::Col<int>>> >::type start_edges(start_edgesSEXP);
-    Rcpp::traits::input_parameter< const std::vector<std::vector<double>>& >::type logP(logPSEXP);
+    Rcpp::traits::input_parameter< const Rcpp::List& >::type logP(logPSEXP);
     Rcpp::traits::input_parameter< const std::vector<double>& >::type logA(logASEXP);
     Rcpp::traits::input_parameter< const std::vector<int>& >::type max_iter_vec(max_iter_vecSEXP);
     Rcpp::traits::input_parameter< const std::vector<int>& >::type seeds(seedsSEXP);
@@ -269,13 +269,13 @@ BEGIN_RCPP
 END_RCPP
 }
 // tree_mc3_parallel_seeded
-List tree_mc3_parallel_seeded(std::vector<std::vector<arma::Col<int>>> start_edges, const std::vector<std::vector<double>>& logP, const std::vector<double>& logA, const std::vector<int>& max_iter_vec, const std::vector<int>& seeds, const std::vector<double>& temperatures, int swap_interval);
+List tree_mc3_parallel_seeded(std::vector<std::vector<arma::Col<int>>> start_edges, const Rcpp::List& logP, const std::vector<double>& logA, const std::vector<int>& max_iter_vec, const std::vector<int>& seeds, const std::vector<double>& temperatures, int swap_interval);
 RcppExport SEXP _mitodrift_tree_mc3_parallel_seeded(SEXP start_edgesSEXP, SEXP logPSEXP, SEXP logASEXP, SEXP max_iter_vecSEXP, SEXP seedsSEXP, SEXP temperaturesSEXP, SEXP swap_intervalSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< std::vector<std::vector<arma::Col<int>>> >::type start_edges(start_edgesSEXP);
-    Rcpp::traits::input_parameter< const std::vector<std::vector<double>>& >::type logP(logPSEXP);
+    Rcpp::traits::input_parameter< const Rcpp::List& >::type logP(logPSEXP);
     Rcpp::traits::input_parameter< const std::vector<double>& >::type logA(logASEXP);
     Rcpp::traits::input_parameter< const std::vector<int>& >::type max_iter_vec(max_iter_vecSEXP);
     Rcpp::traits::input_parameter< const std::vector<int>& >::type seeds(seedsSEXP);
@@ -286,13 +286,13 @@ BEGIN_RCPP
 END_RCPP
 }
 // tree_mc3_parallel_seeded_deo
-List tree_mc3_parallel_seeded_deo(std::vector<std::vector<arma::Col<int>>> start_edges, const std::vector<std::vector<double>>& logP, const std::vector<double>& logA, const std::vector<int>& max_iter_vec, const std::vector<int>& seeds, const std::vector<double>& temperatures, int swap_interval, int deo_phase);
+List tree_mc3_parallel_seeded_deo(std::vector<std::vector<arma::Col<int>>> start_edges, const Rcpp::List& logP, const std::vector<double>& logA, const std::vector<int>& max_iter_vec, const std::vector<int>& seeds, const std::vector<double>& temperatures, int swap_interval, int deo_phase);
 RcppExport SEXP _mitodrift_tree_mc3_parallel_seeded_deo(SEXP start_edgesSEXP, SEXP logPSEXP, SEXP logASEXP, SEXP max_iter_vecSEXP, SEXP seedsSEXP, SEXP temperaturesSEXP, SEXP swap_intervalSEXP, SEXP deo_phaseSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< std::vector<std::vector<arma::Col<int>>> >::type start_edges(start_edgesSEXP);
-    Rcpp::traits::input_parameter< const std::vector<std::vector<double>>& >::type logP(logPSEXP);
+    Rcpp::traits::input_parameter< const Rcpp::List& >::type logP(logPSEXP);
     Rcpp::traits::input_parameter< const std::vector<double>& >::type logA(logASEXP);
     Rcpp::traits::input_parameter< const std::vector<int>& >::type max_iter_vec(max_iter_vecSEXP);
     Rcpp::traits::input_parameter< const std::vector<int>& >::type seeds(seedsSEXP);

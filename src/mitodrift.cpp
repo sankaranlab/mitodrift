@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 using namespace Rcpp;
 using namespace RcppParallel;
@@ -435,13 +436,15 @@ static inline double score_tree_bp2_core(const int* e_ptr, int m, int n, int C, 
 // bp2: Belief-propagation function.
 // logP_list: List of flattened likelihood matrices (each in row-major order)
 // logA: Flattened transition matrix (row-major order)
-// [[Rcpp::export]]
-double score_tree_bp_wrapper2(arma::Col<int> E,
-                              const std::vector< std::vector<double> >& logP_list,
-                              const std::vector<double>& logA) {
-	const int L = static_cast<int>(logP_list.size());
+// Core scorer over L per-locus row-major C x n logP blocks given as raw
+// pointers (no copy of the n*C*L data).
+double score_tree_bp_ptrs(arma::Col<int> E,
+                          const std::vector<const double*>& logP_ptrs,
+                          std::size_t logP_len,
+                          const std::vector<double>& logA) {
+	const int L = static_cast<int>(logP_ptrs.size());
 	const int C = static_cast<int>(std::sqrt(logA.size()));
-	const int n = static_cast<int>(logP_list[0].size() / C);
+	const int n = static_cast<int>(logP_len / C);
 	const int m = static_cast<int>(E.n_elem / 2);
 
 	// 1-indexed (R) -> 0-indexed (C++)
@@ -470,11 +473,48 @@ double score_tree_bp_wrapper2(arma::Col<int> E,
 	for (int l = 0; l < L; ++l) {
 		std::fill(msg_nm.begin(), msg_nm.end(), 0.0);
 		logZ += score_tree_bp2_core(e_ptr, m, n, C, root,
-		                            logP_list[l].data(),
+		                            logP_ptrs[static_cast<std::size_t>(l)],
 		                            expA_shifted.data(), row_maxA.data(),
 		                            msg_nm.data(), temp.data(), u.data());
 	}
 	return logZ;
+}
+
+// std::vector front end, for C++ callers that already hold copied data.
+double score_tree_bp_vec(const arma::Col<int>& E,
+                         const std::vector< std::vector<double> >& logP_list,
+                         const std::vector<double>& logA) {
+	if (logP_list.empty()) stop("logP must contain at least one locus");
+	std::vector<const double*> ptrs;
+	ptrs.reserve(logP_list.size());
+	for (const auto& x : logP_list) ptrs.push_back(x.data());
+	return score_tree_bp_ptrs(E, ptrs, logP_list[0].size(), logA);
+}
+
+// R front end: reads the list elements in place instead of letting Rcpp copy
+// the whole n*C*L logP list into a std::vector<std::vector<double>>.
+// [[Rcpp::export]]
+double score_tree_bp_wrapper2(arma::Col<int> E,
+                              const Rcpp::List& logP_list,
+                              const std::vector<double>& logA) {
+	const R_xlen_t nl = logP_list.size();
+	if (nl == 0) stop("logP must contain at least one locus");
+	std::vector<Rcpp::NumericVector> keep;
+	std::vector<const double*> ptrs;
+	ptrs.reserve(static_cast<std::size_t>(nl));
+	std::size_t len = 0;
+	for (R_xlen_t l = 0; l < nl; ++l) {
+		SEXP el = logP_list[l];
+		if (TYPEOF(el) != REALSXP) {
+			keep.emplace_back(Rcpp::as<Rcpp::NumericVector>(el));
+			el = keep.back();
+		}
+		const std::size_t el_len = static_cast<std::size_t>(Rf_xlength(el));
+		if (l == 0) len = el_len;
+		else if (el_len != len) stop("All logP elements must have the same length");
+		ptrs.push_back(REAL(el));
+	}
+	return score_tree_bp_ptrs(E, ptrs, len, logA);
 }
 
 
@@ -490,6 +530,387 @@ double score_tree_bp_wrapper2(arma::Col<int> E,
  * upward to the root, updating F along that single path. This yields O(height × C × L)
  * updates per proposal instead of O(n × C × L).
  */
+
+// ---------------------------------------------------------------------------
+// Scaled-linear block arithmetic shared by NNIData and NNICache. Blocks are
+// C x L, laid out [c][l] -> c*L + l. These are free functions (not NNICache
+// members) only so the immutable per-dataset precompute in NNIData runs the
+// exact same instructions as the per-tree cache; see NNICache's scaling note.
+// ---------------------------------------------------------------------------
+
+// Form temp[c][l] = A_lin[c][l] * B_lin[c][l] * D_lin[c][l] for the three
+// scaled-linear inputs, returning in extra_exp[l] any additional
+// power-of-two correction needed for that locus.
+//
+// All three inputs are normalised so max_c is in [0.5,1), so the product
+// is at most 1 -- but its max over c can still underflow to zero if the
+// three distributions concentrate on nearly disjoint states (the product
+// of three values each around 1e-103 or smaller). That is astronomically
+// unlikely for this model, whose emission probabilities carry an error/
+// contamination floor, but it would be a silent wrong answer rather than a
+// crash, so it is detected and handled exactly rather than assumed away:
+// the affected locus is recomputed through logs, which cannot underflow.
+inline void md_form_triple_product(
+    const int C, const int L,
+    const double* A_lin, const double* B_lin, const double* D_lin,
+    double* temp, int* extra_exp
+) {
+    for (int c = 0; c < C; ++c) {
+        const double* a_ptr = A_lin + static_cast<std::size_t>(c) * L;
+        const double* b_ptr = B_lin + static_cast<std::size_t>(c) * L;
+        const double* d_ptr = D_lin + static_cast<std::size_t>(c) * L;
+        double* t_ptr = temp + static_cast<std::size_t>(c) * L;
+        for (int l = 0; l < L; ++l) t_ptr[l] = a_ptr[l] * b_ptr[l] * d_ptr[l];
+    }
+    for (int l = 0; l < L; ++l) {
+        extra_exp[l] = 0;
+        double mx = 0.0;
+        for (int c = 0; c < C; ++c) {
+            const double v = temp[static_cast<std::size_t>(c) * L + l];
+            if (v > mx) mx = v;
+        }
+        if (mx > 0.0) continue;              // ordinary case, nothing to fix
+        // Either genuinely all-zero (impossible data at this locus, which
+        // must stay zero and become -Inf at the root) or an underflowed
+        // product. Distinguish, and rescue only the latter.
+        bool any_input_zero_everywhere = true;
+        for (int c = 0; c < C && any_input_zero_everywhere; ++c) {
+            const std::size_t idx = static_cast<std::size_t>(c) * L + l;
+            if (A_lin[idx] > 0.0 && B_lin[idx] > 0.0 && D_lin[idx] > 0.0) {
+                any_input_zero_everywhere = false;
+            }
+        }
+        if (any_input_zero_everywhere) continue;   // genuine zero
+        const double neg_inf = -std::numeric_limits<double>::infinity();
+        double max_lg = neg_inf;
+        for (int c = 0; c < C; ++c) {
+            const std::size_t idx = static_cast<std::size_t>(c) * L + l;
+            const double lg = std::log(A_lin[idx]) + std::log(B_lin[idx]) + std::log(D_lin[idx]);
+            temp[idx] = lg;                        // stash the log briefly
+            if (lg > max_lg) max_lg = lg;
+        }
+        const int e = static_cast<int>(std::ceil(max_lg / M_LN2));
+        const double shift = e * M_LN2;
+        for (int c = 0; c < C; ++c) {
+            const std::size_t idx = static_cast<std::size_t>(c) * L + l;
+            temp[idx] = std::exp(temp[idx] - shift);
+        }
+        extra_exp[l] = e;
+    }
+}
+
+// Renormalise a C x L linear block per locus into [0.5,1) using exact
+// power-of-two scaling (frexp/ldexp introduce no rounding), accumulating
+// the exponent into outS.
+inline void md_normalize_block(
+    const int C, const int L,
+    const double* in, double* out, int* outS, const int* base_exp
+) {
+    for (int l = 0; l < L; ++l) {
+        double mx = 0.0;
+        for (int c = 0; c < C; ++c) {
+            const double v = in[static_cast<std::size_t>(c) * L + l];
+            if (v > mx) mx = v;
+        }
+        if (mx > 0.0 && std::isfinite(mx)) {
+            int e = 0;
+            std::frexp(mx, &e);
+            const double inv = std::ldexp(1.0, -e);
+            for (int c = 0; c < C; ++c) {
+                const std::size_t idx = static_cast<std::size_t>(c) * L + l;
+                out[idx] = in[idx] * inv;
+            }
+            outS[l] = base_exp[l] + e;
+        } else {
+            for (int c = 0; c < C; ++c) out[static_cast<std::size_t>(c) * L + l] = 0.0;
+            outS[l] = 0;
+        }
+    }
+}
+
+// Read-only view of a logP list: L pointers, each to a row-major C x n
+// block (P_l[c * n + node]). Lets the samplers read R's own list elements
+// in place instead of Rcpp copying the whole n*C*L list into a
+// std::vector<std::vector<double>> on every call.
+struct LogPView {
+    std::vector<const double*> ptr;
+    std::size_t len = 0;   // C * n, identical for every locus
+
+    LogPView() = default;
+
+    explicit LogPView(const std::vector<std::vector<double>>& v) {
+        if (v.empty()) stop("logP must contain at least one locus");
+        len = v[0].size();
+        ptr.reserve(v.size());
+        for (const auto& x : v) {
+            if (x.size() != len) stop("All logP elements must have the same length");
+            ptr.push_back(x.data());
+        }
+    }
+
+    // Elements that are not already double vectors are coerced; `keep`
+    // holds those coerced copies alive for the view's lifetime.
+    LogPView(const Rcpp::List& v, std::vector<Rcpp::NumericVector>& keep) {
+        const R_xlen_t nl = v.size();
+        if (nl == 0) stop("logP must contain at least one locus");
+        ptr.reserve(static_cast<std::size_t>(nl));
+        for (R_xlen_t l = 0; l < nl; ++l) {
+            SEXP el = v[l];
+            if (TYPEOF(el) != REALSXP) {
+                keep.emplace_back(Rcpp::as<Rcpp::NumericVector>(el));
+                el = keep.back();
+            }
+            const std::size_t el_len = static_cast<std::size_t>(Rf_xlength(el));
+            if (l == 0) len = el_len;
+            else if (el_len != len) stop("All logP elements must have the same length");
+            ptr.push_back(REAL(el));
+        }
+    }
+
+    std::size_t size() const { return ptr.size(); }
+};
+
+// Immutable, tree-independent precompute shared by every NNICache built for
+// the same (logP, logA): all chains of a run, and every temperature of an
+// MC3 ensemble. Holds
+//   * the scaled-linear emission blocks P for every node. Tip blocks are
+//     stored once each; internal-node blocks are deduplicated, since the
+//     model gives every internal node the same uninformative emission (the
+//     root differs), so normally only two internal blocks are stored. An
+//     internal node whose input column differs bitwise from both reference
+//     columns gets its own block, so arbitrary inputs remain exact.
+//   * the tip messages F[tip]. A tip's upward message depends only on its
+//     own emission and A, never on topology (NNI never changes a tip's
+//     subtree), so it is identical in every cache and never rewritten.
+//   * the transition matrices.
+// Node numbering follows NNICache: tips are 0..nTips-1, internal nodes
+// nTips..n-1. Per-tree caches then store F/G for internal nodes only.
+struct NNIData {
+    int n = 0, C = 0, L = 0, nTips = 0;
+    std::size_t CL = 0;
+
+    std::vector<double> row_maxA;          // size C
+    arma::Mat<double> expA_shifted_t;      // exp(A) rows as columns (C x C)
+    arma::Mat<double> expA_plain;          // (parent row, child col)
+    arma::Mat<double> expA_plain_t;        // (child row, parent col)
+
+    std::vector<double> P_tip;             // nTips * CL
+    std::vector<int> P_tip_scale;          // nTips * L
+    std::vector<double> P_int_pool;        // n_slots * CL
+    std::vector<int> P_int_pool_scale;     // n_slots * L
+    std::vector<std::size_t> P_int_slot;   // (n - nTips): internal node -> pool slot
+
+    std::vector<double> F_tip;             // nTips * CL
+    std::vector<int> F_tip_scale;          // nTips * L
+
+    inline const double* P_at(int v) const {
+        return v < nTips
+            ? P_tip.data() + static_cast<std::size_t>(v) * CL
+            : P_int_pool.data() + P_int_slot[static_cast<std::size_t>(v - nTips)] * CL;
+    }
+    inline const int* PS_at(int v) const {
+        return v < nTips
+            ? P_tip_scale.data() + static_cast<std::size_t>(v) * L
+            : P_int_pool_scale.data() + P_int_slot[static_cast<std::size_t>(v - nTips)] * L;
+    }
+    std::size_t n_internal_slots() const { return P_int_slot.empty() ? 0 : P_int_pool.size() / CL; }
+
+    // Transpose node `node` of logP into the scaled-linear representation:
+    // per locus, normalise so max_c lies in [0.5,1) and keep the discarded
+    // power of two in `scale`.
+    void fill_P_block(const LogPView& logP, int node, double* out, int* scale, double* col) const {
+        for (int l = 0; l < L; ++l) {
+            const double* P_l = logP.ptr[static_cast<std::size_t>(l)];
+            double mx = -std::numeric_limits<double>::infinity();
+            for (int c = 0; c < C; ++c) {
+                const double v = P_l[static_cast<std::size_t>(c) * n + node];
+                col[c] = v;
+                if (v > mx) mx = v;
+            }
+            if (!std::isfinite(mx)) {
+                // every state impossible at this locus: keep exact zeros
+                for (int c = 0; c < C; ++c) out[static_cast<std::size_t>(c) * L + l] = 0.0;
+                scale[l] = 0;
+                continue;
+            }
+            // Split mx into an integer power of two plus a residual so the
+            // stored values land in [0.5,1) without any rounding beyond the
+            // single exp() per entry.
+            const int e = static_cast<int>(std::ceil(mx / M_LN2));
+            const double shift = e * M_LN2;
+            for (int c = 0; c < C; ++c) {
+                out[static_cast<std::size_t>(c) * L + l] = std::exp(col[c] - shift);
+            }
+            scale[l] = e;
+        }
+    }
+
+    // Bitwise equality of two nodes' input columns across all loci.
+    bool same_input_column(const LogPView& logP, int a, int b) const {
+        for (int l = 0; l < L; ++l) {
+            const double* P_l = logP.ptr[static_cast<std::size_t>(l)];
+            for (int c = 0; c < C; ++c) {
+                const double x = P_l[static_cast<std::size_t>(c) * n + a];
+                const double y = P_l[static_cast<std::size_t>(c) * n + b];
+                if (std::memcmp(&x, &y, sizeof(double)) != 0) return false;
+            }
+        }
+        return true;
+    }
+
+    NNIData(const LogPView& logP, const std::vector<double>& logA, int nTips_in);
+};
+
+struct NNIDataPWorker : public Worker {
+    const NNIData& d;
+    const LogPView& logP;
+    double* out;
+    int* out_scale;
+    const std::vector<int>& nodes;   // node to fill for each output slot
+    NNIDataPWorker(const NNIData& d, const LogPView& logP, double* out, int* out_scale,
+                   const std::vector<int>& nodes)
+        : d(d), logP(logP), out(out), out_scale(out_scale), nodes(nodes) {}
+    void operator()(std::size_t begin, std::size_t end) {
+        std::vector<double> col(static_cast<std::size_t>(d.C));
+        for (std::size_t i = begin; i < end; ++i) {
+            d.fill_P_block(logP, nodes[i], out + i * d.CL,
+                           out_scale + i * static_cast<std::size_t>(d.L), col.data());
+        }
+    }
+};
+
+struct NNIDataMatchWorker : public Worker {
+    const NNIData& d;
+    const LogPView& logP;
+    int ref0, ref1;
+    std::vector<int>& match;         // per internal node: 0, 1, or -1
+    NNIDataMatchWorker(const NNIData& d, const LogPView& logP, int ref0, int ref1,
+                       std::vector<int>& match)
+        : d(d), logP(logP), ref0(ref0), ref1(ref1), match(match) {}
+    void operator()(std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            const int v = d.nTips + static_cast<int>(i);
+            if (v == ref0 || d.same_input_column(logP, v, ref0)) match[i] = 0;
+            else if (ref1 >= 0 && (v == ref1 || d.same_input_column(logP, v, ref1))) match[i] = 1;
+            else match[i] = -1;
+        }
+    }
+};
+
+struct NNIDataFTipWorker : public Worker {
+    NNIData& d;
+    NNIDataFTipWorker(NNIData& d) : d(d) {}
+    void operator()(std::size_t begin, std::size_t end) {
+        // Mirrors NNICache's construction-time F[tip] computation exactly:
+        // a tip's child-message accumulator is the all-ones identity with
+        // exponent 0, so F[tip][r] = sum_j A[r][j] * P[tip][j] * 1 * 1.
+        const std::size_t CL = d.CL;
+        const int L = d.L, C = d.C;
+        std::vector<double> temp(CL), s_full(CL), ones(CL, 1.0);
+        std::vector<int> extra(static_cast<std::size_t>(L)), base(static_cast<std::size_t>(L));
+        for (std::size_t v = begin; v < end; ++v) {
+            const double* P_ptr = d.P_tip.data() + v * CL;
+            const int* P_sc = d.P_tip_scale.data() + v * static_cast<std::size_t>(L);
+            md_form_triple_product(C, L, P_ptr, ones.data(), ones.data(), temp.data(), extra.data());
+            for (int l = 0; l < L; ++l) base[l] = P_sc[l] + 0 + extra[l];
+            arma::Mat<double> T(temp.data(), L, C, false, true);
+            arma::Mat<double> S(s_full.data(), L, C, false, true);
+            S = T * d.expA_plain_t;
+            md_normalize_block(C, L, s_full.data(),
+                               d.F_tip.data() + v * CL,
+                               d.F_tip_scale.data() + v * static_cast<std::size_t>(L),
+                               base.data());
+        }
+    }
+};
+
+inline NNIData::NNIData(const LogPView& logP, const std::vector<double>& logA, int nTips_in) {
+    L = static_cast<int>(logP.size());
+    C = static_cast<int>(std::sqrt(logA.size()));
+    if (C < 1 || static_cast<std::size_t>(C) * C != logA.size()) stop("logA must be a flattened square matrix");
+    if (logP.len % static_cast<std::size_t>(C) != 0) stop("logP element length must be a multiple of C");
+    n = static_cast<int>(logP.len / C);
+    nTips = nTips_in;
+    if (nTips < 2 || n != 2 * nTips - 1) stop("logP node count does not match the tree's tip count");
+    CL = static_cast<std::size_t>(C) * static_cast<std::size_t>(L);
+
+    row_maxA.resize(C);
+    expA_shifted_t.set_size(C, C);
+    for (int r = 0; r < C; ++r) {
+        const double* Arow = logA.data() + static_cast<size_t>(r) * C;
+        double mr = Arow[0];
+        for (int j = 1; j < C; ++j) if (Arow[j] > mr) mr = Arow[j];
+        row_maxA[r] = mr;
+        for (int j = 0; j < C; ++j) expA_shifted_t(j, r) = std::exp(Arow[j] - mr);
+    }
+    // Raw (unshifted) transition probabilities: expA_plain(u, k) = A[u][k]
+    // = P(child state k | parent state u); entries are in [0,1] so no shift.
+    expA_plain.set_size(C, C);
+    for (int u = 0; u < C; ++u) {
+        const double* Arow = logA.data() + static_cast<size_t>(u) * C;
+        for (int k = 0; k < C; ++k) expA_plain(u, k) = std::exp(Arow[k]);
+    }
+    // Same probabilities contracted along the child index, precomputed once.
+    expA_plain_t.set_size(C, C);
+    for (int r = 0; r < C; ++r)
+        for (int j = 0; j < C; ++j) expA_plain_t(j, r) = expA_plain(r, j);
+
+    // Tip emission blocks.
+    P_tip.resize(static_cast<std::size_t>(nTips) * CL);
+    P_tip_scale.assign(static_cast<std::size_t>(nTips) * L, 0);
+    {
+        std::vector<int> tips(static_cast<std::size_t>(nTips));
+        std::iota(tips.begin(), tips.end(), 0);
+        NNIDataPWorker w(*this, logP, P_tip.data(), P_tip_scale.data(), tips);
+        parallelFor(0, tips.size(), w);
+    }
+
+    // Internal emission blocks, deduplicated against the first two internal
+    // nodes' input columns (one of which is normally the root).
+    const int n_int = n - nTips;
+    const int ref0 = nTips;
+    const int ref1 = n_int > 1 ? nTips + 1 : -1;
+    std::vector<int> match(static_cast<std::size_t>(n_int), -1);
+    {
+        NNIDataMatchWorker w(*this, logP, ref0, ref1, match);
+        parallelFor(0, match.size(), w);
+    }
+    P_int_slot.assign(static_cast<std::size_t>(n_int), 0);
+    std::vector<int> slot_nodes;
+    slot_nodes.push_back(ref0);
+    bool ref1_distinct = false;
+    if (ref1 >= 0 && match[1] == 1) { slot_nodes.push_back(ref1); ref1_distinct = true; }
+    for (int i = 0; i < n_int; ++i) {
+        if (match[i] == 0) {
+            P_int_slot[i] = 0;
+        } else if (match[i] == 1 && ref1_distinct) {
+            P_int_slot[i] = 1;
+        } else {
+            P_int_slot[i] = slot_nodes.size();
+            slot_nodes.push_back(nTips + i);
+        }
+    }
+    P_int_pool.resize(slot_nodes.size() * CL);
+    P_int_pool_scale.assign(slot_nodes.size() * static_cast<std::size_t>(L), 0);
+    {
+        NNIDataPWorker w(*this, logP, P_int_pool.data(), P_int_pool_scale.data(), slot_nodes);
+        parallelFor(0, slot_nodes.size(), w);
+    }
+
+    // Tip messages.
+    F_tip.assign(static_cast<std::size_t>(nTips) * CL, 0.0);
+    F_tip_scale.assign(static_cast<std::size_t>(nTips) * L, 0);
+    {
+        NNIDataFTipWorker w(*this);
+        parallelFor(0, static_cast<std::size_t>(nTips), w);
+    }
+}
+
+inline std::shared_ptr<const NNIData> make_nni_data(
+    const LogPView& logP, const std::vector<double>& logA, const arma::Col<int>& E) {
+    const int m = static_cast<int>(E.n_elem / 2);
+    return std::make_shared<const NNIData>(logP, logA, m / 2 + 1);
+}
 
 struct NNICache {
 	// static tree info
@@ -513,8 +934,10 @@ struct NNICache {
     arma::Mat<double> expA_plain;         // raw exp(A), (parent row, child col) — for outside/down messages
     arma::Mat<double> expA_plain_t;       // expA_plain transposed: (child row, parent col) — for inside/up messages
 
-	// data likelihoods
-	std::vector< std::vector<double> > logP_list;	// L × (C*n), row-major per locus
+	// Immutable per-dataset precompute (emission blocks P, tip messages
+	// F[tip], transition matrices), shared by every cache built from the
+	// same logP/logA. See NNIData.
+	std::shared_ptr<const NNIData> data;
 
 	// SCALED LINEAR representation (not log space). F/G/P below hold ordinary
 	// probabilities, each normalised per (node, locus) so that
@@ -541,14 +964,20 @@ struct NNICache {
 	// special-casing: its scale entry is meaningless but never consulted.
 
 	// per-locus cached child→parent contributions F and root logZ
-    // F layout: [node][c][l] -> node * (C*L) + c*L + l
-	std::vector<double> F;		// n * C * L, linear
-	std::vector<int> F_scale;	// n * L, power-of-two exponent for F
+    // F layout: [internal node][c][l] -> (node - nTips) * (C*L) + c*L + l.
+    // Only internal nodes are stored here: a tip's F never changes and is
+    // identical across caches, so it lives in the shared NNIData (F_tip).
+    // Always address F through F_at()/F_mut(), never by raw index.
+	std::vector<double> F;		// (n - nTips) * C * L, linear
+	std::vector<int> F_scale;	// (n - nTips) * L, power-of-two exponent for F
 	// per-locus cached "outside" messages G (everything except node's own
-	// subtree, expressed in node's own state space). Same layout as F.
+	// subtree, expressed in node's own state space). Same layout as F, and
+	// likewise internal nodes only: G is only ever read at a node that has
+	// children (as a parent's outside message, or at the internal node p1 of
+	// a proposal), so G[tip] would never be read. Address via G_at()/G_mut().
 	// G[root] is identically 1 (scale 0) — the root has no outside context.
-	std::vector<double> G;		// n * C * L, linear
-	std::vector<int> G_scale;	// n * L, power-of-two exponent for G
+	std::vector<double> G;		// (n - nTips) * C * L, linear
+	std::vector<int> G_scale;	// (n - nTips) * L, power-of-two exponent for G
 
 	// Lazy validity tracking for G, two layers:
 	//
@@ -616,8 +1045,8 @@ struct NNICache {
 	mutable bool fast_staged_ready = false;
 
 	std::vector<double> logZ;	// L
-    std::vector<double> logP_storage; // n * C * L, linear (see scaling note above)
-    std::vector<int> P_scale;         // n * L, power-of-two exponent for logP_storage
+    // Emission blocks P (scaled-linear, see the scaling note above) live in
+    // the shared NNIData; address them via P_at()/PS_at().
     // All-ones block, the multiplicative identity, so a two-factor product can
     // reuse the guarded three-factor form_triple_product path.
     std::vector<double> ones_CL;      // C * L
@@ -707,15 +1136,23 @@ struct NNICache {
         staged_S.insert(staged_S.end(), src_scale, src_scale + L);
     }
 
+	// Legacy convenience constructor: builds a private NNIData. Callers that
+	// build several caches for the same data (multi-chain MCMC, MC3) should
+	// build one NNIData and use the shared-data constructor below instead.
 	NNICache(arma::Col<int> E_in,
 		const std::vector< std::vector<double> >& logP_in,
 		const std::vector<double>& logA_in,
-        bool reorder = true) {
+        bool reorder = true)
+        : NNICache(E_in, make_nni_data(LogPView(logP_in), logA_in, E_in), reorder) {}
 
-        L = static_cast<int>(logP_in.size());
-        C = static_cast<int>(std::sqrt(logA_in.size()));
-        n = static_cast<int>(logP_in[0].size() / C);
-        CL = static_cast<std::size_t>(C) * static_cast<std::size_t>(L);
+	NNICache(arma::Col<int> E_in,
+		std::shared_ptr<const NNIData> data_in,
+        bool reorder = true) : data(std::move(data_in)) {
+
+        L = data->L;
+        C = data->C;
+        n = data->n;
+        CL = data->CL;
 
         // Initialize scratch space
         scratch_temp.resize(CL);
@@ -762,100 +1199,33 @@ struct NNICache {
 			else children_of[p][1] = c;
 		}
         rebuild_internal_edge_indices();
-
-		// A precompute
-        row_maxA.resize(C);
-        expA_shifted_t.set_size(C, C);
-        for (int r = 0; r < C; ++r) {
-            const double* Arow = logA_in.data() + static_cast<size_t>(r) * C;
-            double mr = Arow[0];
-            for (int j = 1; j < C; ++j) if (Arow[j] > mr) mr = Arow[j];
-            row_maxA[r] = mr;
-            for (int j = 0; j < C; ++j) {
-                expA_shifted_t(j, r) = std::exp(Arow[j] - mr);
-            }
+        if (nTips != data->nTips || n != 2 * nTips - 1) {
+            stop("NNICache: tree does not match the shared data's tip count");
         }
 
-        // Raw (unshifted) transition probabilities for outside/down messages:
-        // expA_plain(u, k) = A[u][k] = P(child state k | parent state u).
-        // No row-max shift needed here: entries are true probabilities in
-        // [0, 1], so exponentiating logA directly cannot overflow.
-        expA_plain.set_size(C, C);
-        for (int u = 0; u < C; ++u) {
-            const double* Arow = logA_in.data() + static_cast<size_t>(u) * C;
-            for (int k = 0; k < C; ++k) {
-                expA_plain(u, k) = std::exp(Arow[k]);
-            }
-        }
+		// Transition precompute is tiny (C x C); copy it from the shared data.
+        row_maxA = data->row_maxA;
+        expA_shifted_t = data->expA_shifted_t;
+        expA_plain = data->expA_plain;
+        expA_plain_t = data->expA_plain_t;
 
-        // expA_plain_t(j, r) = A[r][j]: the same probabilities contracted along
-        // the child index instead, used by compute_F_vectorized. Precomputed
-        // once rather than transposing inside the hot loop.
-        expA_plain_t.set_size(C, C);
-        for (int r = 0; r < C; ++r) {
-            for (int j = 0; j < C; ++j) {
-                expA_plain_t(j, r) = expA_plain(r, j);
-            }
-        }
-
-		// Transpose logP into the scaled-linear representation: exponentiate
-		// once here, per (node, locus) normalised so max_c is in [0.5,1) with
-		// the discarded power of two kept in P_scale. Everything downstream
-		// then stays linear (see the scaling note on F).
-        logP_storage.resize(static_cast<std::size_t>(n) * C * L);
-        P_scale.assign(static_cast<std::size_t>(n) * L, 0);
-        {
-            std::vector<double> col(C);
-            for (int node = 0; node < n; ++node) {
-                for (int l = 0; l < L; ++l) {
-                    const auto& P_l = logP_in[l];
-                    double mx = -std::numeric_limits<double>::infinity();
-                    for (int c = 0; c < C; ++c) {
-                        const double v = P_l[static_cast<std::size_t>(c) * n + node];
-                        col[c] = v;
-                        if (v > mx) mx = v;
-                    }
-                    const std::size_t base = static_cast<std::size_t>(node) * C * L;
-                    if (!std::isfinite(mx)) {
-                        // every state impossible at this locus: keep exact zeros
-                        for (int c = 0; c < C; ++c) logP_storage[base + c * L + l] = 0.0;
-                        P_scale[static_cast<std::size_t>(node) * L + l] = 0;
-                        continue;
-                    }
-                    // Split mx into an integer power of two plus a residual so
-                    // the stored values land in [0.5,1) without any rounding
-                    // beyond the single exp() per entry.
-                    const int e = static_cast<int>(std::ceil(mx / M_LN2));
-                    const double shift = e * M_LN2;
-                    for (int c = 0; c < C; ++c) {
-                        logP_storage[base + c * L + l] = std::exp(col[c] - shift);
-                    }
-                    P_scale[static_cast<std::size_t>(node) * L + l] = e;
-                }
-            }
-        }
-
-		// allocate caches (linear values plus per-locus power-of-two exponents)
-		F.assign(static_cast<std::size_t>(n) * C * L, 0.0);
-		F_scale.assign(static_cast<std::size_t>(n) * L, 0);
-		G.assign(static_cast<std::size_t>(n) * C * L, 0.0);
-		G_scale.assign(static_cast<std::size_t>(n) * L, 0);
-		// G[root] is identically 1 with exponent 0 (linear), the multiplicative
-		// identity -- the log-space version's 0 meant the same thing.
-		std::fill(G.begin() + static_cast<std::size_t>(root) * C * L,
-		          G.begin() + static_cast<std::size_t>(root) * C * L + CL, 1.0);
+		// allocate caches (linear values plus per-locus power-of-two
+		// exponents), internal nodes only. G is first used as the
+		// multiplicative accumulator of children's messages (starting at 1,
+		// the linear identity, exponent 0) for each internal node while F is
+		// built bottom-up; it is overwritten with the real outside messages
+		// by recompute_G_subtree below, so no separate n*C*L accumulator is
+		// needed.
+        const std::size_t n_int = static_cast<std::size_t>(n - nTips);
+		F.assign(n_int * CL, 0.0);
+		F_scale.assign(n_int * L, 0);
+		G.assign(n_int * CL, 1.0);
+		G_scale.assign(n_int * L, 0);
 		logZ.assign(L, 0.0);
-
-        // Multiplicative accumulator for children messages: starts at 1, the
-        // linear identity (the log-space version started at 0 for the same
-        // reason).
-        std::vector<double> msg_nm(static_cast<std::size_t>(n) * C * L, 1.0);
-        std::vector<int> msg_scale(static_cast<std::size_t>(n) * L, 0);
 
         // Scratch buffers for initialization
         std::vector<double> init_temp(CL);
         std::vector<double> init_s_full(CL);
-        std::vector<double> init_ones(CL, 1.0);
         std::vector<int> init_extra(L);
         std::vector<int> init_base(L);
 
@@ -866,42 +1236,43 @@ struct NNICache {
             // F[node][r] = sum_j A[r][j] * P[node][j] * msg[node][j].
             // msg[node] is already complete: E is in postorder, so both of
             // node's children have been folded in before this edge is seen.
-            const double* P_ptr = logP_storage.data() + static_cast<std::size_t>(node) * C * L;
-            const int* P_sc = P_scale.data() + static_cast<std::size_t>(node) * L;
-            const double* msg_ptr = msg_nm.data() + static_cast<std::size_t>(node) * C * L;
-            const int* msg_sc = msg_scale.data() + static_cast<std::size_t>(node) * L;
+            // A tip's F is precomputed in the shared data (same arithmetic
+            // with msg = 1), so only internal nodes are computed here.
+            if (node >= nTips) {
+                const double* P_ptr = P_at(node);
+                const int* P_sc = PS_at(node);
+                const double* msg_ptr = G_at(node);
+                const int* msg_sc = GS_at(node);
 
-            form_triple_product(P_ptr, msg_ptr, init_ones.data(), init_temp.data(), init_extra.data());
-            for (int l = 0; l < L; ++l) init_base[l] = P_sc[l] + msg_sc[l] + init_extra[l];
+                form_triple_product(P_ptr, msg_ptr, ones_CL.data(), init_temp.data(), init_extra.data());
+                for (int l = 0; l < L; ++l) init_base[l] = P_sc[l] + msg_sc[l] + init_extra[l];
 
-            arma::Mat<double> init_T(init_temp.data(), L, C, false, true);
-            arma::Mat<double> init_S(init_s_full.data(), L, C, false, true);
-            init_S = init_T * expA_plain_t;
+                arma::Mat<double> init_T(init_temp.data(), L, C, false, true);
+                arma::Mat<double> init_S(init_s_full.data(), L, C, false, true);
+                init_S = init_T * expA_plain_t;
 
-            normalize_block(init_s_full.data(),
-                            F.data() + static_cast<std::size_t>(node) * C * L,
-                            F_scale.data() + static_cast<std::size_t>(node) * L,
-                            init_base.data());
+                normalize_block(init_s_full.data(), F_mut(node), FS_mut(node), init_base.data());
+            }
 
             // Fold F[node] into the parent's accumulator, then renormalise it
             // so the running product cannot drift toward underflow.
-            double* mp = msg_nm.data() + static_cast<std::size_t>(par) * C * L;
-            const double* fp = F.data() + static_cast<std::size_t>(node) * C * L;
+            double* mp = G_mut(par);
+            const double* fp = F_at(node);
             for (std::size_t idx = 0; idx < CL; ++idx) mp[idx] *= fp[idx];
-            int* mps = msg_scale.data() + static_cast<std::size_t>(par) * L;
-            const int* fs = F_scale.data() + static_cast<std::size_t>(node) * L;
+            int* mps = GS_mut(par);
+            const int* fs = FS_at(node);
             for (int l = 0; l < L; ++l) mps[l] += fs[l];
             normalize_block(mp, mp, mps, mps);
         }
 
         // Root marginal
         {
-            const double* P_root = logP_storage.data() + static_cast<std::size_t>(root) * C * L;
-            const int* P_root_sc = P_scale.data() + static_cast<std::size_t>(root) * L;
-            const double* msg_root = msg_nm.data() + static_cast<std::size_t>(root) * C * L;
-            const int* msg_root_sc = msg_scale.data() + static_cast<std::size_t>(root) * L;
+            const double* P_root = P_at(root);
+            const int* P_root_sc = PS_at(root);
+            const double* msg_root = G_at(root);
+            const int* msg_root_sc = GS_at(root);
 
-            form_triple_product(P_root, msg_root, init_ones.data(), init_temp.data(), init_extra.data());
+            form_triple_product(P_root, msg_root, ones_CL.data(), init_temp.data(), init_extra.data());
 
             current_total_loglik_val = 0.0;
             for (int l = 0; l < L; ++l) {
@@ -917,6 +1288,12 @@ struct NNICache {
                 current_total_loglik_val += logZ[l];
             }
         }
+
+		// G[root] is identically 1 with exponent 0 (linear), the
+		// multiplicative identity -- the log-space version's 0 meant the
+		// same thing. Reset it from its accumulator role above.
+        std::fill(G_mut(root), G_mut(root) + CL, 1.0);
+        std::fill(GS_mut(root), GS_mut(root) + L, 0);
 
         // Build the outside cache G for the whole tree. F[] above is already
         // complete, so this full top-down pass from the root only needs to
@@ -936,8 +1313,8 @@ struct NNICache {
         g_content_clock = 0;
         g_epoch = 0;
 
-        // F was built eagerly above (the per-edge loop that fills F.assign(...)),
-        // so it starts fully valid too -- same all-zero consistent state.
+        // F was built eagerly above, so it starts fully valid too -- same
+        // all-zero consistent state.
         f_content_version.assign(n, 0);
         f_child_content_snapshot0.assign(n, 0);
         f_child_content_snapshot1.assign(n, 0);
@@ -948,6 +1325,29 @@ struct NNICache {
         fast_staged_F_p2.assign(CL, 0.0);
         fast_staged_F_p1.assign(CL, 0.0);
 	}
+
+    // ---- Block accessors: the only way F/G/P are addressed. ----
+    // Tips (v < nTips) read F from the shared data; F/G storage here is
+    // internal nodes only. G_at/G_mut/F_mut must only be called with an
+    // internal node.
+    inline const double* P_at(int v) const { return data->P_at(v); }
+    inline const int* PS_at(int v) const { return data->PS_at(v); }
+    inline const double* F_at(int v) const {
+        return v < nTips
+            ? data->F_tip.data() + static_cast<std::size_t>(v) * CL
+            : F.data() + static_cast<std::size_t>(v - nTips) * CL;
+    }
+    inline const int* FS_at(int v) const {
+        return v < nTips
+            ? data->F_tip_scale.data() + static_cast<std::size_t>(v) * L
+            : F_scale.data() + static_cast<std::size_t>(v - nTips) * L;
+    }
+    inline double* F_mut(int v) { return F.data() + static_cast<std::size_t>(v - nTips) * CL; }
+    inline int* FS_mut(int v) { return F_scale.data() + static_cast<std::size_t>(v - nTips) * L; }
+    inline const double* G_at(int v) const { return G.data() + static_cast<std::size_t>(v - nTips) * CL; }
+    inline const int* GS_at(int v) const { return G_scale.data() + static_cast<std::size_t>(v - nTips) * L; }
+    inline double* G_mut(int v) { return G.data() + static_cast<std::size_t>(v - nTips) * CL; }
+    inline int* GS_mut(int v) { return G_scale.data() + static_cast<std::size_t>(v - nTips) * L; }
 
 	inline int other_child(int parent, int child) const {
 		const auto &ch = children_of[parent];
@@ -967,92 +1367,19 @@ struct NNICache {
         return internal_edge_indices[static_cast<std::size_t>(edge_n - 1)];
     }
 
-    // Form temp[c][l] = A_lin[c][l] * B_lin[c][l] * D_lin[c][l] for the three
-    // scaled-linear inputs, returning in extra_exp[l] any additional
-    // power-of-two correction needed for that locus.
-    //
-    // All three inputs are normalised so max_c is in [0.5,1), so the product
-    // is at most 1 -- but its max over c can still underflow to zero if the
-    // three distributions concentrate on nearly disjoint states (the product
-    // of three values each around 1e-103 or smaller). That is astronomically
-    // unlikely for this model, whose emission probabilities carry an error/
-    // contamination floor, but it would be a silent wrong answer rather than a
-    // crash, so it is detected and handled exactly rather than assumed away:
-    // the affected locus is recomputed through logs, which cannot underflow.
+    // Thin wrappers around the shared free functions (see md_form_triple_product
+    // and md_normalize_block above NNIData).
     inline void form_triple_product(
         const double* A_lin, const double* B_lin, const double* D_lin,
         double* temp, int* extra_exp
     ) const {
-        for (int c = 0; c < C; ++c) {
-            const double* a_ptr = A_lin + c * L;
-            const double* b_ptr = B_lin + c * L;
-            const double* d_ptr = D_lin + c * L;
-            double* t_ptr = temp + c * L;
-            for (int l = 0; l < L; ++l) t_ptr[l] = a_ptr[l] * b_ptr[l] * d_ptr[l];
-        }
-        for (int l = 0; l < L; ++l) {
-            extra_exp[l] = 0;
-            double mx = 0.0;
-            for (int c = 0; c < C; ++c) {
-                const double v = temp[static_cast<std::size_t>(c) * L + l];
-                if (v > mx) mx = v;
-            }
-            if (mx > 0.0) continue;              // ordinary case, nothing to fix
-            // Either genuinely all-zero (impossible data at this locus, which
-            // must stay zero and become -Inf at the root) or an underflowed
-            // product. Distinguish, and rescue only the latter.
-            bool any_input_zero_everywhere = true;
-            for (int c = 0; c < C && any_input_zero_everywhere; ++c) {
-                const std::size_t idx = static_cast<std::size_t>(c) * L + l;
-                if (A_lin[idx] > 0.0 && B_lin[idx] > 0.0 && D_lin[idx] > 0.0) {
-                    any_input_zero_everywhere = false;
-                }
-            }
-            if (any_input_zero_everywhere) continue;   // genuine zero
-            const double neg_inf = -std::numeric_limits<double>::infinity();
-            double max_lg = neg_inf;
-            for (int c = 0; c < C; ++c) {
-                const std::size_t idx = static_cast<std::size_t>(c) * L + l;
-                const double lg = std::log(A_lin[idx]) + std::log(B_lin[idx]) + std::log(D_lin[idx]);
-                temp[idx] = lg;                        // stash the log briefly
-                if (lg > max_lg) max_lg = lg;
-            }
-            const int e = static_cast<int>(std::ceil(max_lg / M_LN2));
-            const double shift = e * M_LN2;
-            for (int c = 0; c < C; ++c) {
-                const std::size_t idx = static_cast<std::size_t>(c) * L + l;
-                temp[idx] = std::exp(temp[idx] - shift);
-            }
-            extra_exp[l] = e;
-        }
+        md_form_triple_product(C, L, A_lin, B_lin, D_lin, temp, extra_exp);
     }
 
-    // Renormalise a C x L linear block per locus into [0.5,1) using exact
-    // power-of-two scaling (frexp/ldexp introduce no rounding), accumulating
-    // the exponent into outS.
     inline void normalize_block(
         const double* in, double* out, int* outS, const int* base_exp
     ) const {
-        for (int l = 0; l < L; ++l) {
-            double mx = 0.0;
-            for (int c = 0; c < C; ++c) {
-                const double v = in[static_cast<std::size_t>(c) * L + l];
-                if (v > mx) mx = v;
-            }
-            if (mx > 0.0 && std::isfinite(mx)) {
-                int e = 0;
-                std::frexp(mx, &e);
-                const double inv = std::ldexp(1.0, -e);
-                for (int c = 0; c < C; ++c) {
-                    const std::size_t idx = static_cast<std::size_t>(c) * L + l;
-                    out[idx] = in[idx] * inv;
-                }
-                outS[l] = base_exp[l] + e;
-            } else {
-                for (int c = 0; c < C; ++c) out[static_cast<std::size_t>(c) * L + l] = 0.0;
-                outS[l] = 0;
-            }
-        }
+        md_normalize_block(C, L, in, out, outS, base_exp);
     }
 
     // out[r][l] = sum_j A[r][j] * (P[j][l] * F_c1[j][l] * F_c2[j][l]), in
@@ -1156,19 +1483,22 @@ struct NNICache {
         while (!stack.empty()) {
             const int u_node = stack.back();
             stack.pop_back();
-            const double* G_u = G.data() + static_cast<std::size_t>(u_node) * C * L;
-            const int* G_u_sc = G_scale.data() + static_cast<std::size_t>(u_node) * L;
-            const double* P_u = logP_storage.data() + static_cast<std::size_t>(u_node) * C * L;
-            const int* P_u_sc = P_scale.data() + static_cast<std::size_t>(u_node) * L;
+            const double* G_u = G_at(u_node);
+            const int* G_u_sc = GS_at(u_node);
+            const double* P_u = P_at(u_node);
+            const int* P_u_sc = PS_at(u_node);
             const auto& ch = children_of[u_node];
             for (int t = 0; t < 2; ++t) {
                 const int v = ch[t];
                 if (v < 0) continue;
+                // G[tip] is never read (G is only consumed at nodes with
+                // children), so it is neither stored nor computed.
+                if (v < nTips) continue;
                 const int sib = ch[1 - t];
-                const double* F_sib = F.data() + static_cast<std::size_t>(sib) * C * L;
-                const int* F_sib_sc = F_scale.data() + static_cast<std::size_t>(sib) * L;
-                double* G_v = G.data() + static_cast<std::size_t>(v) * C * L;
-                int* G_v_sc = G_scale.data() + static_cast<std::size_t>(v) * L;
+                const double* F_sib = F_at(sib);
+                const int* F_sib_sc = FS_at(sib);
+                double* G_v = G_mut(v);
+                int* G_v_sc = GS_mut(v);
                 compute_G_vectorized(G_u, G_u_sc, F_sib, F_sib_sc, P_u, P_u_sc, G_v, G_v_sc, scratch);
                 stack.push_back(v);
             }
@@ -1227,14 +1557,14 @@ struct NNICache {
             f_child_content_snapshot0[v] != f_content_version[c0] ||
             f_child_content_snapshot1[v] != f_content_version[c1]) {
             compute_F_vectorized(
-                F.data() + static_cast<std::size_t>(c0) * C * L,
-                F_scale.data() + static_cast<std::size_t>(c0) * L,
-                F.data() + static_cast<std::size_t>(c1) * C * L,
-                F_scale.data() + static_cast<std::size_t>(c1) * L,
-                logP_storage.data() + static_cast<std::size_t>(v) * C * L,
-                P_scale.data() + static_cast<std::size_t>(v) * L,
-                F.data() + static_cast<std::size_t>(v) * C * L,
-                F_scale.data() + static_cast<std::size_t>(v) * L,
+                F_at(c0),
+                FS_at(c0),
+                F_at(c1),
+                FS_at(c1),
+                P_at(v),
+                PS_at(v),
+                F_mut(v),
+                FS_mut(v),
                 shared_scratch()
             );
             f_content_version[v] = ++f_content_clock;
@@ -1254,14 +1584,14 @@ struct NNICache {
             const int sib = other_child(par, v);
             ensure_f_valid(sib);
             compute_G_vectorized(
-                G.data() + static_cast<std::size_t>(par) * C * L,
-                G_scale.data() + static_cast<std::size_t>(par) * L,
-                F.data() + static_cast<std::size_t>(sib) * C * L,
-                F_scale.data() + static_cast<std::size_t>(sib) * L,
-                logP_storage.data() + static_cast<std::size_t>(par) * C * L,
-                P_scale.data() + static_cast<std::size_t>(par) * L,
-                G.data() + static_cast<std::size_t>(v) * C * L,
-                G_scale.data() + static_cast<std::size_t>(v) * L,
+                G_at(par),
+                GS_at(par),
+                F_at(sib),
+                FS_at(sib),
+                P_at(par),
+                PS_at(par),
+                G_mut(v),
+                GS_mut(v),
                 shared_scratch()
             );
             g_content_version[v] = ++g_content_clock;
@@ -1311,9 +1641,9 @@ struct NNICache {
         double* F_p2_new = fast_staged_F_p2.data();
         int* S_p2_new = fast_staged_S_p2.data();
         compute_F_vectorized(
-            F.data() + static_cast<std::size_t>(c1) * C * L, F_scale.data() + static_cast<std::size_t>(c1) * L,
-            F.data() + static_cast<std::size_t>(cStay) * C * L, F_scale.data() + static_cast<std::size_t>(cStay) * L,
-            logP_storage.data() + static_cast<std::size_t>(p2) * C * L, P_scale.data() + static_cast<std::size_t>(p2) * L,
+            F_at(c1), FS_at(c1),
+            F_at(cStay), FS_at(cStay),
+            P_at(p2), PS_at(p2),
             F_p2_new, S_p2_new,
             scratch
         );
@@ -1323,11 +1653,11 @@ struct NNICache {
         // combine compute_new_loglik_fast didn't need before staging existed.
         double* F_p1_new = fast_staged_F_p1.data();
         int* S_p1_new = fast_staged_S_p1.data();
-        const double* P_p1 = logP_storage.data() + static_cast<std::size_t>(p1) * C * L;
-        const int* P_p1_sc = P_scale.data() + static_cast<std::size_t>(p1) * L;
+        const double* P_p1 = P_at(p1);
+        const int* P_p1_sc = PS_at(p1);
         compute_F_vectorized(
             F_p2_new, S_p2_new,
-            F.data() + static_cast<std::size_t>(cX) * C * L, F_scale.data() + static_cast<std::size_t>(cX) * L,
+            F_at(cX), FS_at(cX),
             P_p1, P_p1_sc,
             F_p1_new, S_p1_new,
             scratch
@@ -1344,8 +1674,8 @@ struct NNICache {
         // is a product rather than a sum, with the exponents added.
         double* Pg = scratch.childF;
         int* Pg_sc = scratch.S_childF;
-        const double* G_p1 = G.data() + static_cast<std::size_t>(p1) * C * L;
-        const int* G_p1_sc = G_scale.data() + static_cast<std::size_t>(p1) * L;
+        const double* G_p1 = G_at(p1);
+        const int* G_p1_sc = GS_at(p1);
         // Routed through form_triple_product (with the ones identity as the
         // third factor) rather than a bare elementwise multiply, so this
         // product gets the same underflow guard as every other one.
@@ -1358,7 +1688,7 @@ struct NNICache {
         // other branch into p1 that this NNI leaves untouched.
         return compute_root_logZ_vectorized(
             F_p2_new, S_p2_new,
-            F.data() + static_cast<std::size_t>(cX) * C * L, F_scale.data() + static_cast<std::size_t>(cX) * L,
+            F_at(cX), FS_at(cX),
             Pg, Pg_sc,
             scratch);
     }
@@ -1390,10 +1720,10 @@ struct NNICache {
         // topology update below -- the snapshot must record each node's
         // NEW children (c1/cX swapped in), not whatever children_of still
         // holds before that update runs.
-        std::copy(fast_staged_F_p2.begin(), fast_staged_F_p2.end(), F.data() + static_cast<std::size_t>(p2) * block);
-        std::copy(fast_staged_F_p1.begin(), fast_staged_F_p1.end(), F.data() + static_cast<std::size_t>(p1) * block);
-        std::copy(fast_staged_S_p2.begin(), fast_staged_S_p2.end(), F_scale.data() + static_cast<std::size_t>(p2) * L);
-        std::copy(fast_staged_S_p1.begin(), fast_staged_S_p1.end(), F_scale.data() + static_cast<std::size_t>(p1) * L);
+        std::copy(fast_staged_F_p2.begin(), fast_staged_F_p2.end(), F_mut(p2));
+        std::copy(fast_staged_F_p1.begin(), fast_staged_F_p1.end(), F_mut(p1));
+        std::copy(fast_staged_S_p2.begin(), fast_staged_S_p2.end(), FS_mut(p2));
+        std::copy(fast_staged_S_p1.begin(), fast_staged_S_p1.end(), FS_mut(p1));
 
         auto &ch1 = children_of[p1];
         if (ch1[0] == c1) ch1[0] = cX; else ch1[1] = cX;
@@ -1487,9 +1817,9 @@ struct NNICache {
         int* scratch_S_p1_ptr = scratch.S_p1;
 
         compute_F_vectorized(
-            F.data() + static_cast<std::size_t>(c1) * C * L, F_scale.data() + static_cast<std::size_t>(c1) * L,
-            F.data() + static_cast<std::size_t>(cStay) * C * L, F_scale.data() + static_cast<std::size_t>(cStay) * L,
-            logP_storage.data() + static_cast<std::size_t>(p2) * C * L, P_scale.data() + static_cast<std::size_t>(p2) * L,
+            F_at(c1), FS_at(c1),
+            F_at(cStay), FS_at(cStay),
+            P_at(p2), PS_at(p2),
             scratch_F_p2_ptr, scratch_S_p2_ptr,
             scratch
         );
@@ -1497,8 +1827,8 @@ struct NNICache {
 
         compute_F_vectorized(
             scratch_F_p2_ptr, scratch_S_p2_ptr,
-            F.data() + static_cast<std::size_t>(cX) * C * L, F_scale.data() + static_cast<std::size_t>(cX) * L,
-            logP_storage.data() + static_cast<std::size_t>(p1) * C * L, P_scale.data() + static_cast<std::size_t>(p1) * L,
+            F_at(cX), FS_at(cX),
+            P_at(p1), PS_at(p1),
             scratch_F_p1_ptr, scratch_S_p1_ptr,
             scratch
         );
@@ -1507,8 +1837,8 @@ struct NNICache {
         if (parent_of[p1] == -1) {
             double new_total = compute_root_logZ_vectorized(
                 scratch_F_p2_ptr, scratch_S_p2_ptr,
-                F.data() + static_cast<std::size_t>(cX) * C * L, F_scale.data() + static_cast<std::size_t>(cX) * L,
-                logP_storage.data() + static_cast<std::size_t>(p1) * C * L, P_scale.data() + static_cast<std::size_t>(p1) * L,
+                F_at(cX), FS_at(cX),
+                P_at(p1), PS_at(p1),
                 scratch
             );
             if (stage_results) {
@@ -1538,8 +1868,8 @@ struct NNICache {
                 const int sib = other_child(root_node, prev_child);
                 double new_total = compute_root_logZ_vectorized(
                     p_prev_childF, p_prev_childS,
-                    F.data() + static_cast<std::size_t>(sib) * C * L, F_scale.data() + static_cast<std::size_t>(sib) * L,
-                    logP_storage.data() + static_cast<std::size_t>(root_node) * C * L, P_scale.data() + static_cast<std::size_t>(root_node) * L,
+                    F_at(sib), FS_at(sib),
+                    P_at(root_node), PS_at(root_node),
                     scratch
                 );
                 if (stage_results) {
@@ -1552,8 +1882,8 @@ struct NNICache {
             const int sib = other_child(v, child);
             compute_F_vectorized(
                 p_childF, p_childS,
-                F.data() + static_cast<std::size_t>(sib) * C * L, F_scale.data() + static_cast<std::size_t>(sib) * L,
-                logP_storage.data() + static_cast<std::size_t>(v) * C * L, P_scale.data() + static_cast<std::size_t>(v) * L,
+                F_at(sib), FS_at(sib),
+                P_at(v), PS_at(v),
                 p_F_v, p_S_v,
                 scratch
             );
@@ -1604,16 +1934,14 @@ struct NNICache {
         std::lock_guard<std::mutex> guard(scratch_mutex);
         if (!staged_ready) stop("No staged NNI proposal to apply");
         const std::size_t block = CL;
-        double* F_ptr = F.data();
         const double* staged_ptr = staged_F.data();
         const int* staged_s_ptr = staged_S.data();
         for (std::size_t idx = 0; idx < staged_nodes.size(); ++idx) {
             const int node_id = staged_nodes[idx];
-            double* dest = F_ptr + static_cast<std::size_t>(node_id) * block;
-            std::copy(staged_ptr, staged_ptr + block, dest);
+            // staged nodes are p2, p1 and p1's ancestors: all internal
+            std::copy(staged_ptr, staged_ptr + block, F_mut(node_id));
             staged_ptr += block;
-            std::copy(staged_s_ptr, staged_s_ptr + L,
-                      F_scale.data() + static_cast<std::size_t>(node_id) * L);
+            std::copy(staged_s_ptr, staged_s_ptr + L, FS_mut(node_id));
             staged_s_ptr += L;
         }
         current_total_loglik_val = staged_total_loglik;
@@ -1733,11 +2061,11 @@ struct NNICache {
         ScratchBuffers scratch = shared_scratch();
         for (int v : order) {
             if (children_of[v][0] < 0) {
-                std::copy(F.data() + static_cast<std::size_t>(v) * C * L,
-                          F.data() + static_cast<std::size_t>(v) * C * L + C * L,
+                std::copy(F_at(v),
+                          F_at(v) + C * L,
                           ground_truth.data() + static_cast<std::size_t>(v) * C * L);
-                std::copy(F_scale.data() + static_cast<std::size_t>(v) * L,
-                          F_scale.data() + static_cast<std::size_t>(v) * L + L,
+                std::copy(FS_at(v),
+                          FS_at(v) + L,
                           ground_truth_scale.data() + static_cast<std::size_t>(v) * L);
                 continue;
             }
@@ -1748,8 +2076,8 @@ struct NNICache {
                 ground_truth_scale.data() + static_cast<std::size_t>(c0) * L,
                 ground_truth.data() + static_cast<std::size_t>(c1v) * C * L,
                 ground_truth_scale.data() + static_cast<std::size_t>(c1v) * L,
-                logP_storage.data() + static_cast<std::size_t>(v) * C * L,
-                P_scale.data() + static_cast<std::size_t>(v) * L,
+                P_at(v),
+                PS_at(v),
                 ground_truth.data() + static_cast<std::size_t>(v) * C * L,
                 ground_truth_scale.data() + static_cast<std::size_t>(v) * L,
                 scratch
@@ -1759,9 +2087,9 @@ struct NNICache {
         // (log-likelihood units) now that the cache itself is scaled-linear.
         for (int v = 0; v < n; ++v) {
             if (v == root) continue; // F[root] is intentionally never set/used
-            const double* a = F.data() + static_cast<std::size_t>(v) * C * L;
+            const double* a = F_at(v);
             const double* b = ground_truth.data() + static_cast<std::size_t>(v) * C * L;
-            const int* as = F_scale.data() + static_cast<std::size_t>(v) * L;
+            const int* as = FS_at(v);
             const int* bs = ground_truth_scale.data() + static_cast<std::size_t>(v) * L;
             for (int c = 0; c < C; ++c) {
                 for (int l = 0; l < L; ++l) {
@@ -1895,7 +2223,7 @@ struct ScoreTreesWorker : public Worker {
     void operator()(std::size_t begin, std::size_t end) {
         // Each iteration scores one tree.
         for (std::size_t i = begin; i < end; i++) {
-            scores[i] = score_tree_bp_wrapper2(trees[i], logP, logA);
+            scores[i] = score_tree_bp_vec(trees[i], logP, logA);
         }
     }
 };
@@ -1977,8 +2305,8 @@ struct score_neighbours: public Worker {
     void operator()(std::size_t begin, std::size_t end) {
         for (std::size_t i = begin; i < end; i++) {
             std::vector<arma::Col<int>> Ep = nnin_cpp(E, i+1);
-            scores[2*i] = score_tree_bp_wrapper2(Ep[0], logP, logA);
-            scores[2*i+1] = score_tree_bp_wrapper2(Ep[1], logP, logA);
+            scores[2*i] = score_tree_bp_vec(Ep[0], logP, logA);
+            scores[2*i+1] = score_tree_bp_vec(Ep[1], logP, logA);
         }
     }
 };
@@ -2007,10 +2335,12 @@ struct score_neighbours_cached: public Worker {
 
 // [[Rcpp::export]]
 NumericVector nni_cpp_parallel_cached(arma::Col<int> E,
-	const std::vector<std::vector<double>>& logP,
+	const Rcpp::List& logP,
 	const std::vector<double>& logA) {
-	// Build a fresh cache for this tree
-	NNICache cache(E, logP, logA);
+	// Build a fresh cache for this tree, reading logP in place
+	std::vector<Rcpp::NumericVector> logP_keep;
+	const LogPView logP_view(logP, logP_keep);
+	NNICache cache(E, make_nni_data(logP_view, logA, E));
 
 	// Number of internal edges (same formula as the original function)
 	int n = E.n_elem / 4 - 1;
@@ -2135,15 +2465,14 @@ std::vector<arma::Col<int>> tree_mcmc_cpp_cached_threadsafe(
 // NNI_CACHE_BIDIRECTIONAL_NOTES.md found to be a net loss). Not used by
 // any production driver -- exists to measure whether this design is
 // actually faster than the baseline before deciding whether to wire it in.
-// [[Rcpp::export]]
-std::vector<arma::Col<int>> tree_mcmc_cpp_cached_threadsafe_fast(
-	arma::Col<int> E,
-	const std::vector< std::vector<double> >& logP,
-	const std::vector<double>& logA,
-    int max_iter = 100, int seed = -1, bool reorder = true) {
+// Thread-safe single-chain sampler on shared, prebuilt data (no R API).
+std::vector<arma::Col<int>> tree_mcmc_fast_impl(
+	const arma::Col<int>& E,
+	const std::shared_ptr<const NNIData>& data,
+    int max_iter, int seed, bool reorder) {
 
 	const int n = static_cast<int>(E.n_elem / 4) - 1;
-	NNICache cache(E, logP, logA, reorder);
+	NNICache cache(E, data, reorder);
 
     std::vector<arma::Col<int>> tree_list(static_cast<size_t>(max_iter) + 1);
     double l_0 = cache.total_loglik();
@@ -2187,21 +2516,28 @@ std::vector<arma::Col<int>> tree_mcmc_cpp_cached_threadsafe_fast(
 	return tree_list;
 }
 
+// [[Rcpp::export]]
+std::vector<arma::Col<int>> tree_mcmc_cpp_cached_threadsafe_fast(
+	arma::Col<int> E,
+	const std::vector< std::vector<double> >& logP,
+	const std::vector<double>& logA,
+    int max_iter = 100, int seed = -1, bool reorder = true) {
+	return tree_mcmc_fast_impl(E, make_nni_data(LogPView(logP), logA, E), max_iter, seed, reorder);
+}
+
 struct SeededTreeChainWorker : public Worker {
     const std::vector< arma::Col<int> >& start_edges;
-    const std::vector< std::vector<double> >& logP;
-    const std::vector<double>& logA;
+    const std::shared_ptr<const NNIData>& data;
     const std::vector<int>& max_iter_vec;
     const std::vector<int>& seeds;
     std::vector< std::vector<arma::Col<int>> >& chain_results;
 
     SeededTreeChainWorker(const std::vector< arma::Col<int> >& start_edges,
-                      const std::vector< std::vector<double> >& logP,
-                      const std::vector<double>& logA,
+                      const std::shared_ptr<const NNIData>& data,
                       const std::vector<int>& max_iter_vec,
                       const std::vector<int>& seeds,
                       std::vector< std::vector<arma::Col<int>> >& chain_results)
-        : start_edges(start_edges), logP(logP), logA(logA),
+        : start_edges(start_edges), data(data),
           max_iter_vec(max_iter_vec), seeds(seeds), chain_results(chain_results) {}
 
     void operator()(std::size_t begin, std::size_t end) {
@@ -2209,15 +2545,15 @@ struct SeededTreeChainWorker : public Worker {
             // Validated bit-identical to tree_mcmc_cpp_cached_threadsafe
             // (the O(depth) baseline, kept as-is and unused in production
             // from here on) -- see NNI_CACHE_BIDIRECTIONAL_NOTES.md.
-            chain_results[i] = tree_mcmc_cpp_cached_threadsafe_fast(start_edges[i], logP, logA, max_iter_vec[i], seeds[i], false);
+            chain_results[i] = tree_mcmc_fast_impl(start_edges[i], data, max_iter_vec[i], seeds[i], false);
         }
     }
 };
 
-// [[Rcpp::export]]
-std::vector< std::vector<arma::Col<int>> > tree_mcmc_parallel_seeded(std::vector< arma::Col<int> > start_edges,
-    const std::vector< std::vector<double> >& logP,
-    const std::vector<double>& logA,
+// All chains share one NNIData (emissions, tip messages), built once here;
+// each chain's cache then holds only its own internal-node F/G.
+std::vector< std::vector<arma::Col<int>> > tree_mcmc_parallel_seeded_impl(std::vector< arma::Col<int> > start_edges,
+    const std::shared_ptr<const NNIData>& data,
     const std::vector<int>& max_iter_vec,
     const std::vector<int>& seeds) {
 
@@ -2232,10 +2568,23 @@ std::vector< std::vector<arma::Col<int>> > tree_mcmc_parallel_seeded(std::vector
 
     std::vector< std::vector<arma::Col<int>> > chain_results(nchains);
 
-    SeededTreeChainWorker worker(start_edges, logP, logA, max_iter_vec, seeds, chain_results);
+    SeededTreeChainWorker worker(start_edges, data, max_iter_vec, seeds, chain_results);
     parallelFor(0, static_cast<std::size_t>(nchains), worker);
 
     return chain_results;
+}
+
+// [[Rcpp::export]]
+std::vector< std::vector<arma::Col<int>> > tree_mcmc_parallel_seeded(std::vector< arma::Col<int> > start_edges,
+    const Rcpp::List& logP,
+    const std::vector<double>& logA,
+    const std::vector<int>& max_iter_vec,
+    const std::vector<int>& seeds) {
+    if (start_edges.empty()) stop("start_edges must be non-empty");
+    std::vector<Rcpp::NumericVector> logP_keep;
+    const LogPView logP_view(logP, logP_keep);
+    const std::shared_ptr<const NNIData> data = make_nni_data(logP_view, logA, start_edges[0]);
+    return tree_mcmc_parallel_seeded_impl(std::move(start_edges), data, max_iter_vec, seeds);
 }
 
 struct MC3ChainResult {
@@ -2247,8 +2596,7 @@ struct MC3ChainResult {
 
 MC3ChainResult tree_mc3_cpp_cached_threadsafe(
     const std::vector<arma::Col<int>>& start_edges,
-    const std::vector<std::vector<double>>& logP,
-    const std::vector<double>& logA,
+    const std::shared_ptr<const NNIData>& data,
     int max_iter,
     int seed,
     const std::vector<double>& temperatures,
@@ -2277,7 +2625,7 @@ MC3ChainResult tree_mc3_cpp_cached_threadsafe(
     caches.reserve(ntemps);
     std::vector<double> loglik(ntemps);
     for (std::size_t t = 0; t < ntemps; ++t) {
-        caches.emplace_back(new NNICache(start_edges[t], logP, logA, false));
+        caches.emplace_back(new NNICache(start_edges[t], data, false));
         loglik[t] = caches[t]->total_loglik();
     }
 
@@ -2345,8 +2693,7 @@ MC3ChainResult tree_mc3_cpp_cached_threadsafe(
 
 struct SeededMC3Worker : public Worker {
     const std::vector<std::vector<arma::Col<int>>>& start_edges;
-    const std::vector<std::vector<double>>& logP;
-    const std::vector<double>& logA;
+    const std::shared_ptr<const NNIData>& data;
     const std::vector<int>& max_iter_vec;
     const std::vector<int>& seeds;
     const std::vector<double>& temperatures;
@@ -2355,20 +2702,19 @@ struct SeededMC3Worker : public Worker {
 
     SeededMC3Worker(
         const std::vector<std::vector<arma::Col<int>>>& start_edges,
-        const std::vector<std::vector<double>>& logP,
-        const std::vector<double>& logA,
+        const std::shared_ptr<const NNIData>& data,
         const std::vector<int>& max_iter_vec,
         const std::vector<int>& seeds,
         const std::vector<double>& temperatures,
         int swap_interval,
         std::vector<MC3ChainResult>& results)
-        : start_edges(start_edges), logP(logP), logA(logA), max_iter_vec(max_iter_vec),
+        : start_edges(start_edges), data(data), max_iter_vec(max_iter_vec),
           seeds(seeds), temperatures(temperatures), swap_interval(swap_interval), results(results) {}
 
     void operator()(std::size_t begin, std::size_t end) {
         for (std::size_t i = begin; i < end; ++i) {
             results[i] = tree_mc3_cpp_cached_threadsafe(
-                start_edges[i], logP, logA, max_iter_vec[i], seeds[i], temperatures, swap_interval);
+                start_edges[i], data, max_iter_vec[i], seeds[i], temperatures, swap_interval);
         }
     }
 };
@@ -2376,7 +2722,7 @@ struct SeededMC3Worker : public Worker {
 // [[Rcpp::export]]
 List tree_mc3_parallel_seeded_serial(
     std::vector<std::vector<arma::Col<int>>> start_edges,
-    const std::vector<std::vector<double>>& logP,
+    const Rcpp::List& logP,
     const std::vector<double>& logA,
     const std::vector<int>& max_iter_vec,
     const std::vector<int>& seeds,
@@ -2407,9 +2753,12 @@ List tree_mc3_parallel_seeded_serial(
         }
     }
 
+    std::vector<Rcpp::NumericVector> logP_keep;
+    const LogPView logP_view(logP, logP_keep);
+    const std::shared_ptr<const NNIData> data = make_nni_data(logP_view, logA, start_edges[0][0]);
     std::vector<MC3ChainResult> results(nchains);
     SeededMC3Worker worker(
-        start_edges, logP, logA, max_iter_vec, seeds, temperatures, swap_interval, results);
+        start_edges, data, max_iter_vec, seeds, temperatures, swap_interval, results);
     parallelFor(0, nchains, worker);
 
     List traces(nchains);
@@ -2434,20 +2783,18 @@ List tree_mc3_parallel_seeded_serial(
 
 struct MC3CacheInitWorker : public Worker {
     const std::vector<std::vector<arma::Col<int>>>& start_edges;
-    const std::vector<std::vector<double>>& logP;
-    const std::vector<double>& logA;
+    const std::shared_ptr<const NNIData>& data;
     std::size_t ntemps;
     std::vector<std::unique_ptr<NNICache>>& caches;
     std::vector<double>& loglik;
 
     MC3CacheInitWorker(
         const std::vector<std::vector<arma::Col<int>>>& start_edges,
-        const std::vector<std::vector<double>>& logP,
-        const std::vector<double>& logA,
+        const std::shared_ptr<const NNIData>& data,
         std::size_t ntemps,
         std::vector<std::unique_ptr<NNICache>>& caches,
         std::vector<double>& loglik)
-        : start_edges(start_edges), logP(logP), logA(logA), ntemps(ntemps),
+        : start_edges(start_edges), data(data), ntemps(ntemps),
           caches(caches), loglik(loglik) {}
 
     void operator()(std::size_t begin, std::size_t end) {
@@ -2455,7 +2802,7 @@ struct MC3CacheInitWorker : public Worker {
             const std::size_t ensemble = task / ntemps;
             const std::size_t temperature = task % ntemps;
             caches[task].reset(new NNICache(
-                start_edges[ensemble][temperature], logP, logA, false));
+                start_edges[ensemble][temperature], data, false));
             loglik[task] = caches[task]->total_loglik();
         }
     }
@@ -2532,7 +2879,7 @@ struct MC3UpdateWorker : public Worker {
 
 List tree_mc3_parallel_seeded_impl(
     std::vector<std::vector<arma::Col<int>>> start_edges,
-    const std::vector<std::vector<double>>& logP,
+    const Rcpp::List& logP,
     const std::vector<double>& logA,
     const std::vector<int>& max_iter_vec,
     const std::vector<int>& seeds,
@@ -2564,6 +2911,11 @@ List tree_mc3_parallel_seeded_impl(
         }
     }
 
+    // One shared NNIData for every (ensemble, temperature) cache.
+    std::vector<Rcpp::NumericVector> logP_keep;
+    const LogPView logP_view(logP, logP_keep);
+    const std::shared_ptr<const NNIData> data = make_nni_data(logP_view, logA, start_edges[0][0]);
+
     // A one-temperature ensemble is ordinary MCMC, including its exact seed
     // stream and output, rather than a special coupled-sampler approximation.
     if (ntemps == 1) {
@@ -2572,7 +2924,7 @@ List tree_mc3_parallel_seeded_impl(
             ordinary_starts[ensemble] = start_edges[ensemble][0];
         }
         const std::vector<std::vector<arma::Col<int>>> ordinary_traces =
-            tree_mcmc_parallel_seeded(ordinary_starts, logP, logA, max_iter_vec, seeds);
+            tree_mcmc_parallel_seeded_impl(ordinary_starts, data, max_iter_vec, seeds);
         List traces(nchains);
         List final_states(nchains);
         for (std::size_t ensemble = 0; ensemble < nchains; ++ensemble) {
@@ -2598,7 +2950,7 @@ List tree_mc3_parallel_seeded_impl(
     const std::size_t ntasks = nchains * ntemps;
     std::vector<std::unique_ptr<NNICache>> caches(ntasks);
     std::vector<double> loglik(ntasks);
-    MC3CacheInitWorker init_worker(start_edges, logP, logA, ntemps, caches, loglik);
+    MC3CacheInitWorker init_worker(start_edges, data, ntemps, caches, loglik);
     parallelFor(0, ntasks, init_worker);
 
     std::vector<std::mt19937> rngs(ntasks);
@@ -2722,7 +3074,7 @@ List tree_mc3_parallel_seeded_impl(
 // [[Rcpp::export]]
 List tree_mc3_parallel_seeded(
     std::vector<std::vector<arma::Col<int>>> start_edges,
-    const std::vector<std::vector<double>>& logP,
+    const Rcpp::List& logP,
     const std::vector<double>& logA,
     const std::vector<int>& max_iter_vec,
     const std::vector<int>& seeds,
@@ -2737,7 +3089,7 @@ List tree_mc3_parallel_seeded(
 // [[Rcpp::export]]
 List tree_mc3_parallel_seeded_deo(
     std::vector<std::vector<arma::Col<int>>> start_edges,
-    const std::vector<std::vector<double>>& logP,
+    const Rcpp::List& logP,
     const std::vector<double>& logA,
     const std::vector<int>& max_iter_vec,
     const std::vector<int>& seeds,
