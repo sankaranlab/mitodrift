@@ -98,11 +98,11 @@ List get_leaf_liks_mat_cpp(const IntegerMatrix &amat,
 		double *M = m.begin();
 
 		for (int j = 0; j < ncells; ++j) {
-			const int idx = i + j * nrow; // (row=i, col=j)
+			const std::size_t idx = static_cast<std::size_t>(i) + static_cast<std::size_t>(j) * nrow; // (row=i, col=j)
 			const int x   = A[idx];
 			const int n   = D[idx];
 
-			double *colptr = M + j * K;   // column j start
+			double *colptr = M + static_cast<std::size_t>(j) * K;   // column j start
 			for (int k = 0; k < K; ++k) {
 				colptr[k] = R::dbinom(static_cast<double>(x),
 									  static_cast<double>(n),

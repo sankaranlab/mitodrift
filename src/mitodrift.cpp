@@ -1311,9 +1311,9 @@ struct NNICache {
         double* F_p2_new = fast_staged_F_p2.data();
         int* S_p2_new = fast_staged_S_p2.data();
         compute_F_vectorized(
-            F.data() + c1 * C * L, F_scale.data() + static_cast<std::size_t>(c1) * L,
-            F.data() + cStay * C * L, F_scale.data() + static_cast<std::size_t>(cStay) * L,
-            logP_storage.data() + p2 * C * L, P_scale.data() + static_cast<std::size_t>(p2) * L,
+            F.data() + static_cast<std::size_t>(c1) * C * L, F_scale.data() + static_cast<std::size_t>(c1) * L,
+            F.data() + static_cast<std::size_t>(cStay) * C * L, F_scale.data() + static_cast<std::size_t>(cStay) * L,
+            logP_storage.data() + static_cast<std::size_t>(p2) * C * L, P_scale.data() + static_cast<std::size_t>(p2) * L,
             F_p2_new, S_p2_new,
             scratch
         );
@@ -1323,11 +1323,11 @@ struct NNICache {
         // combine compute_new_loglik_fast didn't need before staging existed.
         double* F_p1_new = fast_staged_F_p1.data();
         int* S_p1_new = fast_staged_S_p1.data();
-        const double* P_p1 = logP_storage.data() + p1 * C * L;
+        const double* P_p1 = logP_storage.data() + static_cast<std::size_t>(p1) * C * L;
         const int* P_p1_sc = P_scale.data() + static_cast<std::size_t>(p1) * L;
         compute_F_vectorized(
             F_p2_new, S_p2_new,
-            F.data() + cX * C * L, F_scale.data() + static_cast<std::size_t>(cX) * L,
+            F.data() + static_cast<std::size_t>(cX) * C * L, F_scale.data() + static_cast<std::size_t>(cX) * L,
             P_p1, P_p1_sc,
             F_p1_new, S_p1_new,
             scratch
@@ -1344,7 +1344,7 @@ struct NNICache {
         // is a product rather than a sum, with the exponents added.
         double* Pg = scratch.childF;
         int* Pg_sc = scratch.S_childF;
-        const double* G_p1 = G.data() + p1 * C * L;
+        const double* G_p1 = G.data() + static_cast<std::size_t>(p1) * C * L;
         const int* G_p1_sc = G_scale.data() + static_cast<std::size_t>(p1) * L;
         // Routed through form_triple_product (with the ones identity as the
         // third factor) rather than a bare elementwise multiply, so this
@@ -1358,7 +1358,7 @@ struct NNICache {
         // other branch into p1 that this NNI leaves untouched.
         return compute_root_logZ_vectorized(
             F_p2_new, S_p2_new,
-            F.data() + cX * C * L, F_scale.data() + static_cast<std::size_t>(cX) * L,
+            F.data() + static_cast<std::size_t>(cX) * C * L, F_scale.data() + static_cast<std::size_t>(cX) * L,
             Pg, Pg_sc,
             scratch);
     }
@@ -1487,9 +1487,9 @@ struct NNICache {
         int* scratch_S_p1_ptr = scratch.S_p1;
 
         compute_F_vectorized(
-            F.data() + c1 * C * L, F_scale.data() + static_cast<std::size_t>(c1) * L,
-            F.data() + cStay * C * L, F_scale.data() + static_cast<std::size_t>(cStay) * L,
-            logP_storage.data() + p2 * C * L, P_scale.data() + static_cast<std::size_t>(p2) * L,
+            F.data() + static_cast<std::size_t>(c1) * C * L, F_scale.data() + static_cast<std::size_t>(c1) * L,
+            F.data() + static_cast<std::size_t>(cStay) * C * L, F_scale.data() + static_cast<std::size_t>(cStay) * L,
+            logP_storage.data() + static_cast<std::size_t>(p2) * C * L, P_scale.data() + static_cast<std::size_t>(p2) * L,
             scratch_F_p2_ptr, scratch_S_p2_ptr,
             scratch
         );
@@ -1497,8 +1497,8 @@ struct NNICache {
 
         compute_F_vectorized(
             scratch_F_p2_ptr, scratch_S_p2_ptr,
-            F.data() + cX * C * L, F_scale.data() + static_cast<std::size_t>(cX) * L,
-            logP_storage.data() + p1 * C * L, P_scale.data() + static_cast<std::size_t>(p1) * L,
+            F.data() + static_cast<std::size_t>(cX) * C * L, F_scale.data() + static_cast<std::size_t>(cX) * L,
+            logP_storage.data() + static_cast<std::size_t>(p1) * C * L, P_scale.data() + static_cast<std::size_t>(p1) * L,
             scratch_F_p1_ptr, scratch_S_p1_ptr,
             scratch
         );
@@ -1507,8 +1507,8 @@ struct NNICache {
         if (parent_of[p1] == -1) {
             double new_total = compute_root_logZ_vectorized(
                 scratch_F_p2_ptr, scratch_S_p2_ptr,
-                F.data() + cX * C * L, F_scale.data() + static_cast<std::size_t>(cX) * L,
-                logP_storage.data() + p1 * C * L, P_scale.data() + static_cast<std::size_t>(p1) * L,
+                F.data() + static_cast<std::size_t>(cX) * C * L, F_scale.data() + static_cast<std::size_t>(cX) * L,
+                logP_storage.data() + static_cast<std::size_t>(p1) * C * L, P_scale.data() + static_cast<std::size_t>(p1) * L,
                 scratch
             );
             if (stage_results) {
@@ -1538,8 +1538,8 @@ struct NNICache {
                 const int sib = other_child(root_node, prev_child);
                 double new_total = compute_root_logZ_vectorized(
                     p_prev_childF, p_prev_childS,
-                    F.data() + sib * C * L, F_scale.data() + static_cast<std::size_t>(sib) * L,
-                    logP_storage.data() + root_node * C * L, P_scale.data() + static_cast<std::size_t>(root_node) * L,
+                    F.data() + static_cast<std::size_t>(sib) * C * L, F_scale.data() + static_cast<std::size_t>(sib) * L,
+                    logP_storage.data() + static_cast<std::size_t>(root_node) * C * L, P_scale.data() + static_cast<std::size_t>(root_node) * L,
                     scratch
                 );
                 if (stage_results) {
@@ -1552,8 +1552,8 @@ struct NNICache {
             const int sib = other_child(v, child);
             compute_F_vectorized(
                 p_childF, p_childS,
-                F.data() + sib * C * L, F_scale.data() + static_cast<std::size_t>(sib) * L,
-                logP_storage.data() + v * C * L, P_scale.data() + static_cast<std::size_t>(v) * L,
+                F.data() + static_cast<std::size_t>(sib) * C * L, F_scale.data() + static_cast<std::size_t>(sib) * L,
+                logP_storage.data() + static_cast<std::size_t>(v) * C * L, P_scale.data() + static_cast<std::size_t>(v) * L,
                 p_F_v, p_S_v,
                 scratch
             );
