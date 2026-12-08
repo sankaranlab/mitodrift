@@ -1,3 +1,17 @@
+# mitodrift 1.1.1
+
+- Fix a crash on large datasets (e.g. ~20K cells x ~8.5K variants): per-node
+  cache offsets of size `n * C * L` overflowed 32-bit integers; all such
+  offsets now use 64-bit arithmetic.
+- Cut MCMC memory roughly 3-4x. All chains (and all MC3 temperatures) now
+  share one immutable copy of the emission probabilities and tip messages;
+  each chain's cache stores only internal-node messages; and the samplers,
+  ML scorer and EM E-step read `logP` in place instead of copying it.
+- Return memory freed by each pipeline stage (EM, model setup, ML) to the
+  operating system, so a stage's peak no longer stays resident under MCMC.
+- Results are unchanged: sampler traces, MC3 swap statistics, likelihoods
+  and EM fits are bit-identical to 1.1.0 for the same inputs and seeds.
+
 # mitodrift 1.0.2
 
 - Initial public release.
