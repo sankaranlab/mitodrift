@@ -170,8 +170,8 @@ trim_tree_exp = function(tree, tol) {
 	node_confs[is.na(node_confs)] <- 0
 	
 	internal_nodes <- (n_tip + 1L):(n_tip + tree$Nnode)
-	desc_nodes <- TreeTools::CladeSizes(tree, nodes = internal_nodes)
-	clade_tips <- as.integer((desc_nodes + 2L) / 2L)
+	# CladeSizes() counts tips only when internal = FALSE
+	clade_tips <- TreeTools::CladeSizes(tree, internal = FALSE, nodes = internal_nodes)
 	
 	# Expected wrong cells per branch: (1 - p) * clade_size
 	exp_wrong <- (1 - node_confs) * clade_tips
